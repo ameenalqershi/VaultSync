@@ -149,6 +149,76 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.Equal(sourceAfter, Observe(source));
     }
 
+    // A candidate ordering control, not a change to the production backup policy.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PreCopyReferenceHashDistinguishesPostCopyEditsFromPreCopyEdits(
+        bool archiveMode, bool changeBeforeCopy)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string backups = Directory.CreateDirectory(Path.Combine(root.Path, "backups")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(root.Path, "restored")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+
+        const string name = "generation.bin";
+        byte[] original = "generation-one"u8.ToArray();
+        byte[] edited = "generation-two"u8.ToArray();
+        string originalHash = Convert.ToHexString(SHA256.HashData(original));
+        string sourceFile = Path.Combine(source, name);
+        File.WriteAllBytes(sourceFile, original);
+
+        var repo = TestRepository.Create(database);
+        int projectId = TestRepository.AddProject(repo, "Reference ordering qualification", source, preset: string.Empty);
+        Project project = repo.GetProjectById(projectId)!;
+        var snapshots = new SnapshotService(repo, new HashService());
+        int reference = await snapshots.CreateSnapshotAsync(project, fullHash: true, hashNow: true);
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(reference)).HashSha256);
+
+        if (changeBeforeCopy)
+            File.WriteAllBytes(sourceFile, edited);
+
+        var backupService = new BackupService(repo, configStore: new FixedConfigStore(database));
+        BackupService.BackupRunResult created = await backupService.RunBackupAsync(
+            project, backups, isAuto: false, useArchiveMode: archiveMode, reuseSnapshotId: reference);
+        Assert.False(created.Cancelled);
+        Assert.True(created.BackupId > 0);
+        Backup backup = repo.GetBackupById(created.BackupId)!;
+        Assert.Equal(reference, backup.SnapshotId);
+        string stored = Path.IsPathFullyQualified(backup.Path) ? backup.Path : Path.Combine(backups, backup.Path);
+        string[] storedBefore = Observe(stored);
+
+        // The live source is now different in both scenarios. Only the
+        // pre-copy edit should make the saved payload differ from its reference.
+        File.WriteAllBytes(sourceFile, edited);
+        Assert.Equal(0, await snapshots.HashMissingFilesAsync(project, reference));
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(reference)).HashSha256);
+        VerifyResult result = Assert.IsType<VerifyResult>(
+            await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(backup, backups));
+        Assert.Equal(1, result.Checked);
+        Assert.Equal(changeBeforeCopy ? 0 : 1, result.Passed);
+        if (changeBeforeCopy)
+        {
+            VerifyMismatch failure = Assert.Single(result.Failures);
+            Assert.Equal("hash-mismatch", failure.Reason);
+            Assert.Equal(originalHash, failure.Expected);
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(edited)), failure.Actual);
+        }
+        else
+        {
+            Assert.Empty(result.Failures);
+        }
+
+        await RestoreExecutionService.RestoreAsync(stored, target, null,
+            [name], null, CancellationToken.None);
+        Assert.Equal(changeBeforeCopy ? edited : original, File.ReadAllBytes(Path.Combine(target, name)));
+        Assert.Equal(storedBefore, Observe(stored));
+        Assert.Equal(edited, File.ReadAllBytes(sourceFile));
+    }
+
     private static string[] Observe(string folder) =>
         Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(folder, path).Replace('\\', '/') + ":" +
