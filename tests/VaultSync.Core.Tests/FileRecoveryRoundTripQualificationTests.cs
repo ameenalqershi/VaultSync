@@ -219,6 +219,87 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.Equal(edited, File.ReadAllBytes(sourceFile));
     }
 
+    // Characterize the fast snapshot path separately from a post-copy edit.
+    // The live source remains unchanged throughout the second backup.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RepeatedBackupReferenceCharacterization(
+        bool archiveMode, bool preHashReference)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string backups = Directory.CreateDirectory(Path.Combine(root.Path, "backups")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(root.Path, "restored")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+        const string name = "generation.bin";
+        byte[] original = "generation-one"u8.ToArray();
+        byte[] edited = "generation-two"u8.ToArray();
+        string originalHash = Convert.ToHexString(SHA256.HashData(original));
+        string editedHash = Convert.ToHexString(SHA256.HashData(edited));
+        string sourceFile = Path.Combine(source, name);
+        File.WriteAllBytes(sourceFile, original);
+        DateTime firstWrite = DateTime.UtcNow.AddMinutes(-10);
+        File.SetLastWriteTimeUtc(sourceFile, firstWrite);
+
+        var repo = TestRepository.Create(database);
+        int projectId = TestRepository.AddProject(repo, "Repeated reference qualification", source, preset: string.Empty);
+        Project project = repo.GetProjectById(projectId)!;
+        var service = new BackupService(repo, configStore: new FixedConfigStore(database));
+        var snapshots = new SnapshotService(repo, new HashService());
+        BackupService.BackupRunResult first = await service.RunBackupAsync(
+            project, backups, isAuto: false, useArchiveMode: archiveMode);
+        Assert.True(first.BackupId > 0);
+        Backup firstBackup = repo.GetBackupById(first.BackupId)!;
+        await snapshots.HashMissingFilesAsync(project, firstBackup.SnapshotId);
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(firstBackup.SnapshotId)).HashSha256);
+
+        File.WriteAllBytes(sourceFile, edited);
+        File.SetLastWriteTimeUtc(sourceFile, firstWrite.AddMinutes(5));
+        string[] currentSource = Observe(source);
+
+        int? reference = preHashReference
+            ? await snapshots.CreateSnapshotAsync(project, fullHash: false, hashNow: true)
+            : null;
+        BackupService.BackupRunResult second = await service.RunBackupAsync(
+            project, backups, isAuto: false, useArchiveMode: archiveMode,
+            fullSnapshotHash: false, reuseSnapshotId: reference);
+        Assert.False(second.Cancelled);
+        Assert.True(second.BackupId > 0);
+        Backup secondBackup = repo.GetBackupById(second.BackupId)!;
+        Assert.NotEqual(firstBackup.SnapshotId, secondBackup.SnapshotId);
+        await snapshots.HashMissingFilesAsync(project, secondBackup.SnapshotId);
+        Assert.Equal(preHashReference ? editedHash : originalHash,
+            Assert.Single(repo.GetFilesForSnapshot(secondBackup.SnapshotId)).HashSha256);
+
+        VerifyResult result = Assert.IsType<VerifyResult>(
+            await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(secondBackup, backups));
+        Assert.Equal(1, result.Checked);
+        Assert.Equal(preHashReference ? 1 : 0, result.Passed);
+        if (!preHashReference)
+        {
+            VerifyMismatch failure = Assert.Single(result.Failures);
+            Assert.Equal("hash-mismatch", failure.Reason);
+            Assert.Equal(originalHash, failure.Expected);
+            Assert.Equal(editedHash, failure.Actual);
+        }
+        else
+        {
+            Assert.Empty(result.Failures);
+        }
+
+        string stored = Path.IsPathFullyQualified(secondBackup.Path)
+            ? secondBackup.Path : Path.Combine(backups, secondBackup.Path);
+        string[] storedBefore = Observe(stored);
+        await RestoreExecutionService.RestoreAsync(stored, target, null, [name], null, CancellationToken.None);
+        Assert.Equal(edited, File.ReadAllBytes(Path.Combine(target, name)));
+        Assert.Equal(currentSource, Observe(source));
+        Assert.Equal(storedBefore, Observe(stored));
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(firstBackup.SnapshotId)).HashSha256);
+    }
+
     private static string[] Observe(string folder) =>
         Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(folder, path).Replace('\\', '/') + ":" +
