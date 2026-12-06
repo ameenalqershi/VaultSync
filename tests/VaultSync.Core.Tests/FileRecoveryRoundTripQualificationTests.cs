@@ -78,6 +78,77 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.Equal(witnessBefore, Observe(witness));
     }
 
+
+    // Characterization only: a deferred hash belongs to the live source at
+    // the time of hashing. Record the difference from the saved generation.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task DeferredSourceHashCharacterizationDistinguishesSourceChangesFromSavedBytes(
+        bool archiveMode, bool deleteSource)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string backups = Directory.CreateDirectory(Path.Combine(root.Path, "backups")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(root.Path, "restored")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+
+        const string name = "generation.bin";
+        byte[] saved = "generation-one"u8.ToArray();
+        byte[] changed = "generation-two"u8.ToArray();
+        string originalHash = Convert.ToHexString(SHA256.HashData(saved));
+        string sourceFile = Path.Combine(source, name);
+        File.WriteAllBytes(sourceFile, saved);
+        string[] original = Observe(source);
+
+        var repo = TestRepository.Create(database);
+        int projectId = TestRepository.AddProject(repo, "Deferred hash qualification", source, preset: string.Empty);
+        Project project = repo.GetProjectById(projectId)!;
+        var backupService = new BackupService(repo, configStore: new FixedConfigStore(database));
+        BackupService.BackupRunResult created = await backupService.RunBackupAsync(
+            project, backups, isAuto: false, useArchiveMode: archiveMode);
+        Assert.False(created.Cancelled);
+        Assert.True(created.BackupId > 0);
+        Backup backup = repo.GetBackupById(created.BackupId)!;
+        string stored = Path.IsPathFullyQualified(backup.Path) ? backup.Path : Path.Combine(backups, backup.Path);
+        string[] storedBefore = Observe(stored);
+        Assert.True(string.IsNullOrWhiteSpace(Assert.Single(repo.GetFilesForSnapshot(backup.SnapshotId)).HashSha256));
+
+        if (deleteSource)
+            File.Delete(sourceFile);
+        else
+            File.WriteAllBytes(sourceFile, changed);
+
+        string[] sourceAfter = Observe(source);
+        int hashed = await new SnapshotService(repo, new HashService())
+            .HashMissingFilesAsync(project, backup.SnapshotId);
+        FileEntry entry = Assert.Single(repo.GetFilesForSnapshot(backup.SnapshotId));
+        Assert.Equal(deleteSource ? 0 : 1, hashed);
+        if (deleteSource)
+            Assert.True(string.IsNullOrWhiteSpace(entry.HashSha256));
+        else
+            Assert.Equal(Convert.ToHexString(SHA256.HashData(changed)), entry.HashSha256);
+
+        // No corruption was introduced into the stored backup. The verifier
+        // nevertheless cannot establish the original bytes against this hash.
+        VerifyResult result = Assert.IsType<VerifyResult>(
+            await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(backup, backups));
+        Assert.Equal(1, result.Checked);
+        Assert.Equal(0, result.Passed);
+        VerifyMismatch mismatch = Assert.Single(result.Failures);
+        Assert.Equal(name, mismatch.RelPath);
+        Assert.Equal("hash-mismatch", mismatch.Reason);
+        Assert.Equal(originalHash, mismatch.Actual);
+
+        await RestoreExecutionService.RestoreAsync(stored, target, null,
+            [name], null, CancellationToken.None);
+        Assert.Equal(original, Observe(target));
+        Assert.Equal(storedBefore, Observe(stored));
+        Assert.Equal(sourceAfter, Observe(source));
+    }
+
     private static string[] Observe(string folder) =>
         Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(folder, path).Replace('\\', '/') + ":" +
