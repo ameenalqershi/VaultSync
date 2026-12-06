@@ -142,6 +142,40 @@ public sealed class DeferredSnapshotReferenceFreshnessTests
         Assert.Equal(expectedHash, Assert.Single(repo.GetFilesForSnapshot(first)).HashSha256);
     }
 
+    // Characterization only: metadata equality cannot prove byte equality.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SameMetadataEditRequiresFullHashToDetect(bool fullHash)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+        string file = Path.Combine(source, "reference.bin");
+        byte[] original = "original"u8.ToArray();
+        byte[] edited = "modified"u8.ToArray();
+        File.WriteAllBytes(file, original);
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(-20));
+        DateTime timestamp = File.GetLastWriteTimeUtc(file);
+        var repo = TestRepository.Create(database);
+        int projectId = TestRepository.AddProject(repo, "Same metadata boundary", source, preset: string.Empty);
+        Project project = repo.GetProjectById(projectId)!;
+        var service = new SnapshotService(repo, new HashService());
+        int first = await service.CreateSnapshotAsync(project, fullHash: true, hashNow: true);
+        string originalHash = Convert.ToHexString(SHA256.HashData(original));
+        string editedHash = Convert.ToHexString(SHA256.HashData(edited));
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(first)).HashSha256);
+        File.WriteAllBytes(file, edited);
+        File.SetLastWriteTimeUtc(file, timestamp);
+        Assert.Equal(timestamp, File.GetLastWriteTimeUtc(file));
+        Assert.Equal(original.Length, new FileInfo(file).Length);
+        int second = await service.CreateSnapshotAsync(project, fullHash: fullHash, hashNow: false);
+        Assert.Equal(fullHash ? 1 : 0, await service.HashMissingFilesAsync(project, second));
+        Assert.Equal(fullHash ? editedHash : originalHash,
+            Assert.Single(repo.GetFilesForSnapshot(second)).HashSha256);
+        Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(first)).HashSha256);
+    }
+
     private static string[] Observe(string folder) =>
         Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(folder, path).Replace('\\', '/') + ":" +
