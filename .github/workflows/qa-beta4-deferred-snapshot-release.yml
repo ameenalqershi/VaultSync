@@ -1,0 +1,39 @@
+name: Beta 4 release-target deferred snapshot fix (fork QA)
+on:
+  push:
+    branches: ["qa/beta4-deferred-snapshot-release"]
+permissions:
+  contents: read
+jobs:
+  qualification:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: f7f925c8d16808364030ee3f42994a0e19dbab04
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Confirm exact source
+        run: git rev-parse HEAD
+      - name: Restore
+        run: dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj
+      - name: Build
+        run: dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Focused qualification
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --filter "FullyQualifiedName~DeferredSnapshotReferenceFreshnessTests|FullyQualifiedName~VerifyServiceTests" --logger "trx;LogFileName=focused.trx" --results-directory TestResults
+      - name: Full Core suite
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --logger "trx;LogFileName=core.trx" --results-directory TestResults
+      - name: Preserve results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: qualification-${{ matrix.os }}
+          path: TestResults/*.trx
+          if-no-files-found: warn
