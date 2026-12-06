@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2dbb8020da869ee6c483b77889c59d759b8d98e5
+          ref: cae98e21aa605da1f3c994cbea2d17b14507922f
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
@@ -27,7 +27,7 @@ jobs:
       - name: Build
         run: dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
       - name: Focused qualification
-        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --filter "FullyQualifiedName~StoredBackupQualificationTests|FullyQualifiedName~VerifyServiceTests" --logger "trx;LogFileName=focused.trx" --results-directory TestResults
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --filter "FullyQualifiedName~StoredBackupQualificationTests|FullyQualifiedName~VerifyServiceTests|FullyQualifiedName~FileRecoveryQualificationTests|FullyQualifiedName~RestoreExecutionServiceTests" --logger "trx;LogFileName=focused.trx" --results-directory TestResults
       - name: Full Core suite
         run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --logger "trx;LogFileName=core.trx" --results-directory TestResults
       - name: Preserve results
