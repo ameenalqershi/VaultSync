@@ -1,0 +1,56 @@
+name: Beta 4 Windows metadata import A-B diagnostics
+on:
+  push:
+    branches: ["qa/beta4-windows-import-diagnostics"]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: baseline
+            source: 5ac671f6b1240f291c26d8c2721d9c667c29da92
+          - variant: candidate
+            source: 24a8fb8b120ca6ca656d3aa7cd0fbcce5d51651a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.source }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build exact revision
+        run: |
+          git rev-parse HEAD
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Isolated metadata import repetitions
+        id: isolated
+        shell: pwsh
+        run: |
+          $failed = 0
+          foreach ($i in 1..5) {
+            dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~AutomaticMetadataImportTests.AutomaticImport_PreservesSourceFilesAndLocalFields_WithoutRetention_WhileExplicitRetentionStillWorks" --logger "trx;LogFileName=isolated-$i.trx" --results-directory TestResults
+            if ($LASTEXITCODE -ne 0) { $failed++ }
+          }
+          Write-Host "Isolated failures: $failed/5"
+          if ($failed -gt 0) { exit 1 }
+      - name: Metadata import class
+        if: ${{ !cancelled() && steps.isolated.outcome != 'skipped' }}
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter "FullyQualifiedName~AutomaticMetadataImportTests" --logger "trx;LogFileName=metadata-class.trx" --results-directory TestResults
+      - name: Full Core suite (unmodified parallel policy)
+        if: ${{ !cancelled() && steps.isolated.outcome != 'skipped' }}
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger "trx;LogFileName=core.trx" --results-directory TestResults
+      - name: Preserve evidence even on failure
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: import-diagnostics-${{ matrix.variant }}
+          path: TestResults/*.trx
+          if-no-files-found: warn
