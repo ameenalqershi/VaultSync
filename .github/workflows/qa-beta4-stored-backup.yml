@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 33eb9085813550fbafe90610fd5cf8e47e22d3d5
+          ref: 5ac671f6b1240f291c26d8c2721d9c667c29da92
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
