@@ -219,14 +219,14 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.Equal(edited, File.ReadAllBytes(sourceFile));
     }
 
-    // Characterize the fast snapshot path separately from a post-copy edit.
+    // Regress stale references in the fast snapshot path, separately from a post-copy edit.
     // The live source remains unchanged throughout the second backup.
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
-    public async Task RepeatedBackupReferenceCharacterization(
+    public async Task RepeatedBackupRefreshesChangedFileReference(
         bool archiveMode, bool preHashReference)
     {
         using var root = new TempDirectory();
@@ -270,25 +270,21 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.True(second.BackupId > 0);
         Backup secondBackup = repo.GetBackupById(second.BackupId)!;
         Assert.NotEqual(firstBackup.SnapshotId, secondBackup.SnapshotId);
-        await snapshots.HashMissingFilesAsync(project, secondBackup.SnapshotId);
-        Assert.Equal(preHashReference ? editedHash : originalHash,
-            Assert.Single(repo.GetFilesForSnapshot(secondBackup.SnapshotId)).HashSha256);
+        FileEntry secondEntry = Assert.Single(repo.GetFilesForSnapshot(secondBackup.SnapshotId));
+        if (preHashReference)
+            Assert.Equal(editedHash, secondEntry.HashSha256);
+        else
+            Assert.True(string.IsNullOrWhiteSpace(secondEntry.HashSha256));
+
+        Assert.Equal(preHashReference ? 0 : 1,
+            await snapshots.HashMissingFilesAsync(project, secondBackup.SnapshotId));
+        Assert.Equal(editedHash, Assert.Single(repo.GetFilesForSnapshot(secondBackup.SnapshotId)).HashSha256);
 
         VerifyResult result = Assert.IsType<VerifyResult>(
             await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(secondBackup, backups));
         Assert.Equal(1, result.Checked);
-        Assert.Equal(preHashReference ? 1 : 0, result.Passed);
-        if (!preHashReference)
-        {
-            VerifyMismatch failure = Assert.Single(result.Failures);
-            Assert.Equal("hash-mismatch", failure.Reason);
-            Assert.Equal(originalHash, failure.Expected);
-            Assert.Equal(editedHash, failure.Actual);
-        }
-        else
-        {
-            Assert.Empty(result.Failures);
-        }
+        Assert.Equal(1, result.Passed);
+        Assert.Empty(result.Failures);
 
         string stored = Path.IsPathFullyQualified(secondBackup.Path)
             ? secondBackup.Path : Path.Combine(backups, secondBackup.Path);
