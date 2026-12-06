@@ -296,6 +296,56 @@ public sealed class FileRecoveryRoundTripQualificationTests
         Assert.Equal(originalHash, Assert.Single(repo.GetFilesForSnapshot(firstBackup.SnapshotId)).HashSha256);
     }
 
+    [Theory]
+    [InlineData("unchanged", false, true)]
+    [InlineData("timestamp", false, false)]
+    [InlineData("size", false, false)]
+    [InlineData("unchanged", true, false)]
+    public async Task DeferredSnapshotRetainsOnlyEligibleReferences(
+        string scenario, bool fullHash, bool expectReuse)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+        string file = Path.Combine(source, "reference.bin");
+        byte[] original = "original"u8.ToArray();
+        File.WriteAllBytes(file, original);
+        DateTime timestamp = DateTime.UtcNow.AddMinutes(-20);
+        File.SetLastWriteTimeUtc(file, timestamp);
+        DateTime recordedTimestamp = File.GetLastWriteTimeUtc(file);
+        string expectedHash = Convert.ToHexString(SHA256.HashData(original));
+
+        var repo = TestRepository.Create(database);
+        int projectId = TestRepository.AddProject(repo, "Deferred eligibility", source, preset: string.Empty);
+        Project project = repo.GetProjectById(projectId)!;
+        var service = new SnapshotService(repo, new HashService());
+        int first = await service.CreateSnapshotAsync(project, fullHash: true, hashNow: true);
+        Assert.Equal(expectedHash, Assert.Single(repo.GetFilesForSnapshot(first)).HashSha256);
+
+        if (scenario == "timestamp")
+        {
+            File.WriteAllBytes(file, "modified"u8.ToArray());
+            File.SetLastWriteTimeUtc(file, recordedTimestamp.AddMinutes(5));
+        }
+        else if (scenario == "size")
+        {
+            File.WriteAllBytes(file, "different-length"u8.ToArray());
+            File.SetLastWriteTimeUtc(file, recordedTimestamp);
+        }
+
+        int second = await service.CreateSnapshotAsync(project, fullHash: fullHash, hashNow: false);
+        FileEntry reference = Assert.Single(repo.GetFilesForSnapshot(second));
+        if (expectReuse)
+            Assert.Equal(expectedHash, reference.HashSha256);
+        else
+            Assert.True(string.IsNullOrWhiteSpace(reference.HashSha256));
+
+        Assert.Equal(expectReuse ? 0 : 1, await service.HashMissingFilesAsync(project, second));
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))),
+            Assert.Single(repo.GetFilesForSnapshot(second)).HashSha256);
+        Assert.Equal(expectedHash, Assert.Single(repo.GetFilesForSnapshot(first)).HashSha256);
+    }
+
     private static string[] Observe(string folder) =>
         Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
             .Select(path => Path.GetRelativePath(folder, path).Replace('\\', '/') + ":" +
