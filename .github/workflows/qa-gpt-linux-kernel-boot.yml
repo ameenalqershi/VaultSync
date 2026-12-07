@@ -53,37 +53,40 @@ jobs:
           /bin/busybox poweroff -f
           SH
           chmod 755 "$root/files/sbin/fixture-init"
-          truncate -s 32M "$root/partition.ext4"
+          mkdir "$root/files/boot"
+          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/$kernel" "$root/files/boot/vmlinuz"
+          cp -a /etc/initramfs-tools "$root/initramfs-config"
+          printf '\nvirtio_pci\nvirtio_blk\next4\n' >> "$root/initramfs-config/modules"
+          sudo mkinitramfs -d "$root/initramfs-config" -o "$root/generated-initrd" "$kver"
+          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "$root/generated-initrd" "$root/files/boot/initrd.img"
+          lsinitramfs "$root/files/boot/initrd.img" > TestResults/initramfs-inventory.txt
+          sha256sum "$root/files/boot/vmlinuz" "$root/files/boot/initrd.img" > TestResults/kernel-sha256.txt
+          uuid="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+          truncate -s 256M "$root/partition.ext4"
           test -f "$root/partition.ext4" && test ! -L "$root/partition.ext4"
-          mkfs.ext4 -q -F -d "$root/files" "$root/partition.ext4"
+          mkfs.ext4 -q -F -U "$uuid" -d "$root/files" "$root/partition.ext4"
           e2fsck -fn "$root/partition.ext4" | tee TestResults/source-ext4.txt
           truncate -s 384M "$root/source.raw"
           test -f "$root/source.raw" && test ! -L "$root/source.raw"
-          sgdisk --clear --new=1:2048:67583 --typecode=1:8300 --change-name=1:fixture --new=2:69632:593919 --typecode=2:ef00 --change-name=2:EFI "$root/source.raw"
+          sgdisk --clear --new=1:2048:526335 --typecode=1:8300 --change-name=1:fixture --new=2:528384:659455 --typecode=2:ef00 --change-name=2:EFI "$root/source.raw"
           dd if="$root/partition.ext4" of="$root/source.raw" bs=512 seek=2048 conv=notrunc status=none
-          truncate -s 256M "$root/esp.fat"
+          truncate -s 64M "$root/esp.fat"
           mkfs.fat -F 32 "$root/esp.fat"
           cat > "$root/grub.cfg" <<'GRUB'
           serial --unit=0 --speed=115200
           terminal_output serial
-          search --no-floppy --file --set=root /vmlinuz
-          linux /vmlinuz root=/dev/vda1 rootfstype=ext4 rootflags=noload ro rootwait init=/sbin/fixture-init console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200 loglevel=7 panic=1
-          initrd /initrd.img
+          search --no-floppy --fs-uuid --set=root FIXTURE_UUID
+          echo VaultSync fixture GRUB root=$root
+          ls ($root)/boot/
+          linux /boot/vmlinuz root=UUID=FIXTURE_UUID rootfstype=ext4 rootflags=noload ro rootwait init=/sbin/fixture-init console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200 loglevel=7 panic=1
+          initrd /boot/initrd.img
           boot
           GRUB
-          grub-mkstandalone -O x86_64-efi -o "$root/BOOTX64.EFI" "boot/grub/grub.cfg=$root/grub.cfg"
+          sed -i "s/FIXTURE_UUID/$uuid/g" "$root/grub.cfg"
+          grub-mkstandalone -O x86_64-efi --modules='part_gpt fat ext2 normal linux search search_fs_uuid' --locales='' --fonts='' -o "$root/BOOTX64.EFI" "boot/grub/grub.cfg=$root/grub.cfg"
           mmd -i "$root/esp.fat" ::/EFI ::/EFI/BOOT
           mcopy -i "$root/esp.fat" "$root/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/$kernel" "$root/vmlinuz"
-          cp -a /etc/initramfs-tools "$root/initramfs-config"
-          printf '\nvirtio_pci\nvirtio_blk\next4\n' >> "$root/initramfs-config/modules"
-          sudo mkinitramfs -d "$root/initramfs-config" -o "$root/generated-initrd" "$kver"
-          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "$root/generated-initrd" "$root/initrd.img"
-          lsinitramfs "$root/initrd.img" > TestResults/initramfs-inventory.txt
-          sha256sum "$root/vmlinuz" "$root/initrd.img" > TestResults/kernel-sha256.txt
-          mcopy -i "$root/esp.fat" "$root/vmlinuz" ::/vmlinuz
-          mcopy -i "$root/esp.fat" "$root/initrd.img" ::/initrd.img
-          dd if="$root/esp.fat" of="$root/source.raw" bs=512 seek=69632 conv=notrunc status=none
+          dd if="$root/esp.fat" of="$root/source.raw" bs=512 seek=528384 conv=notrunc status=none
           sgdisk --verify "$root/source.raw" | tee TestResults/source-gpt.txt
           sha256sum "$root/source.raw" "$root/partition.ext4" "$root/files/witness.txt" "$root/files/payload.bin" > TestResults/source-sha256.txt
           chmod a-w "$root/source.raw"
@@ -197,7 +200,7 @@ jobs:
           test -f "$FIXTURE_ROOT/restored.raw"
           cmp "$FIXTURE_ROOT/source.raw" "$FIXTURE_ROOT/restored.raw"
           sgdisk --verify "$FIXTURE_ROOT/restored.raw" | tee TestResults/restored-gpt.txt
-          dd if="$FIXTURE_ROOT/restored.raw" of="$FIXTURE_ROOT/restored.ext4" bs=512 skip=2048 count=65536 status=none
+          dd if="$FIXTURE_ROOT/restored.raw" of="$FIXTURE_ROOT/restored.ext4" bs=512 skip=2048 count=524288 status=none
           cmp "$FIXTURE_ROOT/partition.ext4" "$FIXTURE_ROOT/restored.ext4"
           e2fsck -fn "$FIXTURE_ROOT/restored.ext4" | tee TestResults/restored-ext4.txt
           debugfs -R "dump /witness.txt $FIXTURE_ROOT/recovered-witness.txt" "$FIXTURE_ROOT/restored.ext4"
