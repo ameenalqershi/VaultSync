@@ -1,0 +1,107 @@
+name: 1.9.0 consolidated dependency qualification
+on:
+  push:
+    branches: ["qa/1.9.0-dependabot-qualification"]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            framework: net10.0
+          - os: windows-2022
+            rid: win-x64
+            framework: net10.0-windows10.0.19041.0
+          - os: macos-15
+            rid: osx-arm64
+            framework: net10.0
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c24dc47d4e68ee73f57555beb7fe07e538945aa0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Confirm exact source
+        run: |
+          if ((git rev-parse HEAD) -ne 'c24dc47d4e68ee73f57555beb7fe07e538945aa0') { throw 'Wrong source revision' }
+          dotnet --info
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+      - name: Native package version availability
+        if: always()
+        run: |
+          [xml]$xml = Get-Content Directory.Packages.props -Raw
+          $packages = @($xml.Project.ItemGroup.PackageVersion)
+          $report = @()
+          foreach ($name in @('SkiaSharp','HarfBuzzSharp')) {
+            $managed = ($packages | Where-Object Include -eq $name).Version
+            foreach ($item in ($packages | Where-Object { $_.Include -like "$name.NativeAssets.*" })) {
+              $id = $item.Include.ToLowerInvariant()
+              try {
+                $versions = (Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$id/index.json" -TimeoutSec 30).versions
+                $report += [pscustomobject]@{package=$item.Include; pinned=$item.Version; managed=$managed; matchingVersionAvailable=($versions -contains $managed); pinnedVersionAvailable=($versions -contains $item.Version); error=$null}
+              } catch {
+                $report += [pscustomobject]@{package=$item.Include; pinned=$item.Version; managed=$managed; matchingVersionAvailable=$null; pinnedVersionAvailable=$null; error=$_.Exception.Message}
+              }
+            }
+          }
+          $report | ConvertTo-Json -Depth 5 | Set-Content TestResults/native-versions.json
+          $report | Format-Table -AutoSize
+      - name: Restore solution
+        run: dotnet restore VaultSync.sln
+      - name: Build application and tests
+        run: |
+          if ('${{ matrix.os }}' -eq 'windows-2022') {
+            dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            foreach ($project in @('UI','RecoveryHost','RecoveryController','CLI','DiskWorker')) {
+              $path = "src/VaultSync.$project/VaultSync.$project.csproj"
+              $arguments = @('build',$path,'-c','Release','--no-restore','-warnaserror','-p:UseSharedCompilation=false','-m:1')
+              if ($project -eq 'UI') { $arguments += @('-f','net10.0') }
+              dotnet @arguments
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Full Core suite
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger "trx;LogFileName=core.trx" --results-directory TestResults
+      - name: Package graph and advisory audit
+        if: always()
+        run: |
+          dotnet list VaultSync.sln package --include-transitive --format json | Out-File -Encoding utf8 TestResults/packages.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet list VaultSync.sln package --include-transitive --vulnerable --format json | Out-File -Encoding utf8 TestResults/vulnerabilities.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish and audit self-contained UI
+        run: |
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f '${{ matrix.framework }}' -r '${{ matrix.rid }}' --self-contained true -o "${{ runner.temp }}/dependency-publish" -warnaserror -p:UseSharedCompilation=false -m:1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/runtime_pack_audit.py --runtimeconfig "${{ runner.temp }}/dependency-publish/VaultSync.UI.runtimeconfig.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "${{ runner.temp }}/dependency-publish/VaultSync.UI.runtimeconfig.json" TestResults/
+          Copy-Item "${{ runner.temp }}/dependency-publish/VaultSync.UI.deps.json" TestResults/
+      - name: Enforce native version consistency
+        if: always()
+        run: |
+          $report = Get-Content TestResults/native-versions.json -Raw | ConvertFrom-Json
+          $bad = @($report | Where-Object { $_.error -or $_.pinned -ne $_.managed -or $_.pinnedVersionAvailable -ne $true })
+          if ($bad.Count -gt 0) { $bad | Format-Table -AutoSize; throw 'Rendering family pins are inconsistent or not verifiable' }
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: dependency-evidence-${{ matrix.os }}
+          path: TestResults/
+          if-no-files-found: warn
