@@ -98,8 +98,8 @@ jobs:
               using var bitmap = new SKBitmap(640, 220);
               using var canvas = new SKCanvas(bitmap);
               canvas.Clear(SKColors.White);
-              canvas.DrawShapedText(arabicShaper, arabic, 20, 70, arabicFont, paint);
-              canvas.DrawShapedText(latinShaper, latin, 20, 145, latinFont, paint);
+              canvas.DrawShapedText(arabicShaper, arabic, 20, 70, SKTextAlign.Left, arabicFont, paint);
+              canvas.DrawShapedText(latinShaper, latin, 20, 145, SKTextAlign.Left, latinFont, paint);
               using var blue = new SKPaint { Color = SKColors.Blue };
               canvas.DrawRect(20, 175, 220, 20, blue);
               canvas.Flush();
@@ -125,7 +125,7 @@ jobs:
           }
           stopwatch.Stop();
           bool windowsChecks = false;
-          if (OperatingSystem.IsWindows())
+          if (OperatingSystem.IsWindowsVersionAtLeast(6, 1))
           {
               byte[] plain = RandomNumberGenerator.GetBytes(64);
               byte[] cipher = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
