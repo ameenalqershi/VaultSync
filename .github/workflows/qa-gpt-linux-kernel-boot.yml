@@ -73,8 +73,10 @@ jobs:
           grub-mkstandalone -O x86_64-efi -o "$root/BOOTX64.EFI" "boot/grub/grub.cfg=$root/grub.cfg"
           mmd -i "$root/esp.fat" ::/EFI ::/EFI/BOOT
           mcopy -i "$root/esp.fat" "$root/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
-          mcopy -i "$root/esp.fat" "/boot/$kernel" ::/vmlinuz
-          mcopy -i "$root/esp.fat" "/boot/initrd.img-$kver" ::/initrd.img
+          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/$kernel" "$root/vmlinuz"
+          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/initrd.img-$kver" "$root/initrd.img"
+          mcopy -i "$root/esp.fat" "$root/vmlinuz" ::/vmlinuz
+          mcopy -i "$root/esp.fat" "$root/initrd.img" ::/initrd.img
           dd if="$root/esp.fat" of="$root/source.raw" bs=512 seek=69632 conv=notrunc status=none
           sgdisk --verify "$root/source.raw" | tee TestResults/source-gpt.txt
           sha256sum "$root/source.raw" "$root/partition.ext4" "$root/files/witness.txt" "$root/files/payload.bin" > TestResults/source-sha256.txt
