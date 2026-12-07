@@ -1,0 +1,114 @@
+name: 1.9.0 repository-native recovery medium isolated boot
+on:
+  push:
+    branches: ["qa/1.9.0-official-recovery-media-boot"]
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Prepare rootless packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          mkdir -p TestResults
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs gdisk dosfstools mtools e2fsprogs uuid-runtime qemu-system-x86 ovmf
+          test "$(id -u)" != 0
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          podman version | tee TestResults/podman-version.txt
+          df -h "$RUNNER_TEMP" | tee TestResults/storage.txt
+      - name: Build pinned Debian recovery root input
+        shell: bash
+        run: |
+          set -euo pipefail
+          podman build --pull=always --platform linux/amd64 --volume /etc/ssl/certs/ca-certificates.crt:/run/build-ca.pem:ro -f packaging/recovery/Debian.Containerfile -t localhost/vaultsync-recovery-qa:source .
+          image="$(podman image inspect --format '{{.Id}}' localhost/vaultsync-recovery-qa:source)"
+          image="${image#sha256:}"
+          [[ "$image" =~ ^[a-f0-9]{64}$ ]]
+          echo "RECOVERY_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "$image" > TestResults/container-id.txt
+          podman run --rm --pull never --network none "$image" cat /usr/share/vaultsync-recovery-packages.tsv > TestResults/debian-packages.tsv
+      - name: Publish exact source and stage repository-native capture installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/vs-media.XXXXXXXX")"
+          echo "MEDIA_ROOT=$root" >> "$GITHUB_ENV"
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -o "$root/ui" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.DiskWorker/VaultSync.DiskWorker.csproj -c Release -r linux-x64 --self-contained true -o "$root/worker" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj -c Release -r linux-x64 --self-contained true -o "$root/host" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj -c Release -r linux-x64 --self-contained true -o "$root/controller" -warnaserror -p:UseSharedCompilation=false -m:1
+          python3 scripts/stage_disk_worker.py --worker-dir "$root/worker" --app-dir "$root/ui" --source-commit "$(git rev-parse HEAD)"
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$root/ui/DiskWorker/VaultSync.DiskWorker.runtimeconfig.json" --runtimeconfig "$root/host/VaultSync.RecoveryHost.runtimeconfig.json" --runtimeconfig "$root/controller/VaultSync.RecoveryController.runtimeconfig.json"
+          mkdir "$root/inputs"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=3 "-DSOURCE_COMMIT=\"$(git rev-parse HEAD)\"" src/VaultSync.RecoveryHost/Native/controller-launch.c -Wl,-z,relro,-z,now -o "$root/inputs/recovery-controller-launch"
+          podman run --rm --pull never --network none "$RECOVERY_IMAGE" cat /usr/lib/systemd/systemd > "$root/inputs/systemd"
+          chmod 755 "$root/inputs/systemd"
+          python3 scripts/stage_recovery_host.py --host-dir "$root/host" --controller-dir "$root/controller" --reader-dir "$root/ui/DiskWorker" --launcher "$root/inputs/recovery-controller-launch" --systemd "$root/inputs/systemd" --output "$root/installation" --source-commit "$(git rev-parse HEAD)" --console-culture en --controller-mode capture
+          cp "$root/installation/recovery.installation.json" TestResults/
+      - name: Assemble repository-native Debian medium without attached block devices
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          scratch="$(uuidgen)"
+          export_uuid="$(uuidgen)"
+          printf '%s\n%s\n' "$scratch" "$export_uuid" > TestResults/storage-uuids.txt
+          (
+            cd "$MEDIA_ROOT"
+            bash "$repo/packaging/recovery/build-debian-media.sh" "$RECOVERY_IMAGE" "$scratch" "$export_uuid"
+          ) | tee TestResults/media-build.txt
+          test -f "$MEDIA_ROOT/recovery.raw" && test ! -L "$MEDIA_ROOT/recovery.raw"
+          sgdisk --verify "$MEDIA_ROOT/recovery.raw" | tee TestResults/gpt-verify.txt
+          sgdisk --print "$MEDIA_ROOT/recovery.raw" | tee TestResults/gpt-layout.txt
+          sha256sum "$MEDIA_ROOT/recovery.raw" > TestResults/media-sha256.txt
+          echo 'Repository-native capture medium assembled and GPT verified; no guest boot, real disk writes or restore qualification.' | tee TestResults/summary.txt
+      - name: Boot exact assembled medium with only owned regular-file storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t uuids < TestResults/storage-uuids.txt
+          test "${#uuids[@]}" = 2
+          for i in 0 1; do
+            f="$MEDIA_ROOT/work-$i.ext4"
+            test ! -e "$f"
+            truncate -s 128M "$f"
+            test -f "$f" && test ! -L "$f"
+            mkfs.ext4 -q -F -U "${uuids[$i]}" "$f"
+          done
+          code=/usr/share/OVMF/OVMF_CODE_4M.fd
+          vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          test -f "$code" && test -f "$vars"
+          cp "$vars" "$MEDIA_ROOT/boot-vars.fd"
+          before="$(sha256sum "$MEDIA_ROOT/recovery.raw")"
+          set +e
+          timeout --kill-after=10s 240s qemu-system-x86_64 -machine q35,accel=tcg -m 2048 -smp 2 -nodefaults -no-reboot -display none -monitor none -net none -serial file:TestResults/recovery-boot.log -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$MEDIA_ROOT/boot-vars.fd" -drive "if=virtio,format=raw,readonly=on,file=$MEDIA_ROOT/recovery.raw" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-0.ext4" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-1.ext4"
+          status=$?
+          set -e
+          tail -n 180 TestResults/recovery-boot.log
+          test "$status" = 0 || test "$status" = 124
+          test "$(sha256sum "$MEDIA_ROOT/recovery.raw")" = "$before"
+          grep -Ei 'Linux version [0-9]' TestResults/recovery-boot.log
+          grep -Ei 'Mounted .*vaultsync.recovery' TestResults/recovery-boot.log
+          grep -Ei 'Mounted .*vaultsync.recovery.exports' TestResults/recovery-boot.log
+          grep -Ei 'Started .*VaultSync offline disk capture|Started vaultsync-recovery.service' TestResults/recovery-boot.log
+          if grep -Ei 'Kernel panic|You are in emergency mode|Failed to mount /srv/vaultsync-recovery' TestResults/recovery-boot.log; then exit 1; fi
+          echo 'Guest boot, storage mount and capture service start observed; no actual capture, restore, admission or interactive UI claimed.' | tee TestResults/boot-summary.txt
+      - name: Preserve only build receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: official-recovery-media-boot-receipts
+          path: TestResults/
+          if-no-files-found: warn
