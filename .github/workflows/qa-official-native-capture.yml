@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          ref: 849999ee093498544b9aa53413a82129aa814b4a
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
@@ -20,7 +20,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          test "$(git rev-parse HEAD)" = 849999ee093498544b9aa53413a82129aa814b4a
           mkdir -p TestResults
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs gdisk dosfstools mtools e2fsprogs uuid-runtime qemu-system-x86 ovmf tesseract-ocr python3-pil
@@ -143,15 +143,27 @@ jobs:
           from PIL import Image
           # Native VT intentionally has no machine-readable approval API.
           # Read the single displayed challenge; fail closed on ambiguity.
+          # Do not assume the PCI discovery order equals the drive argument order.
+          # The only read-only data disk has 64 MiB; the boot medium and both work
+          # volumes have different capacities. Require a single exact candidate,
+          # matching geometry and matching challenge. No guessed characters.
           frame = Image.open("TestResults/console-before.ppm").convert("L")
-          frame.resize((frame.width*3,frame.height*3)).save("TestResults/console-readable.png")
+          # The prompt is written at the bottom of the VT after startup messages.
+          # Pixel-preserving enlargement and dark-on-light text improve legibility.
+          from PIL import ImageOps
+          region = frame.crop((0,frame.height//2,frame.width,frame.height))
+          region = ImageOps.invert(region).point(lambda p: 255 if p >= 150 else 0)
+          region.resize((region.width*4,region.height*4),Image.Resampling.NEAREST).save("TestResults/console-readable.png")
           screen = subprocess.check_output(["tesseract","TestResults/console-readable.png","stdout","--psm","6"], text=True)
           pathlib.Path("TestResults/console-observation.txt").write_text(screen)
           normalized = " ".join(screen.split())
-          assert re.search(r"Source\s+vdd:\s+67,108,864\s+bytes", normalized), "Expected owned 64 MiB disk not displayed"
-          matches = set(re.findall(r"Type exactly\s+(vdd\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+and press Enter", normalized))
-          assert len(matches)==1, "No unique exact challenge for vdd; refusing input"
+          candidates = re.findall(r"Source\s+(vd[a-d])\s*:\s*67,108,864\s+bytes\s*[;:]\s*sectors\s+512/512", normalized)
+          assert len(candidates)==1 and len(re.findall(r"Source\s+vd[a-d]\b",normalized))==1, "Expected one unambiguous owned 64 MiB source"
+          observed = candidates[0]
+          matches = set(re.findall(r"Type exactly\s+(vd[a-d]\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+and press Enter", normalized))
+          assert len(matches)==1, "No unique exact challenge; refusing input"
           challenge = " ".join(matches.pop().split())
+          assert challenge.split()[0]==observed, "Source and challenge mismatch"
           # Normal virtual keyboard only; never inject through guest TTY or bypass admission.
           for char in challenge:
               code = {" ":"spc","-":"minus"}.get(char,char)
