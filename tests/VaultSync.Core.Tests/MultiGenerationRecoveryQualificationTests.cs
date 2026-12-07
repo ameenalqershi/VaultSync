@@ -1,0 +1,140 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using VaultSync.Core.Config;
+using VaultSync.Core.Models;
+using VaultSync.Core.Services;
+using VaultSync.Core.Tests.TestSupport;
+using VaultSync.UI.Services;
+using Xunit;
+
+namespace VaultSync.Core.Tests;
+
+public sealed class MultiGenerationRecoveryQualificationTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ThreeGenerationsPreserveIndependentManifestsAndHistoricalRestores(bool archiveMode)
+    {
+        using var root = new TempDirectory();
+        string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
+        string backups = Directory.CreateDirectory(Path.Combine(root.Path, "backups")).FullName;
+        string witness = Directory.CreateDirectory(Path.Combine(root.Path, "witness")).FullName;
+        string database = Path.Combine(root.Path, "qualification.db");
+        File.WriteAllText(Path.Combine(witness, "outside.txt"), "independent witness");
+        string[] witnessBefore = Manifest(witness);
+        DateTime epoch = DateTime.UtcNow.AddHours(-2);
+        var random = new Random(742903);
+        for (int index = 0; index < 512; index++)
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(source, "files", $"group-{index % 16:D2}")).FullName;
+            byte[] bytes = new byte[1024 + index % 3072];
+            random.NextBytes(bytes);
+            string path = Path.Combine(folder, $"file-{index:D4}.bin");
+            File.WriteAllBytes(path, bytes);
+            File.SetLastWriteTimeUtc(path, epoch);
+        }
+
+        string big = Path.Combine(source, "large.bin");
+        byte[] large = new byte[16 * 1024 * 1024];
+        random.NextBytes(large);
+        File.WriteAllBytes(big, large);
+        File.SetLastWriteTimeUtc(big, epoch);
+        var repo = TestRepository.Create(database);
+        int id = TestRepository.AddProject(repo, "Multi-generation recovery qualification", source, preset: string.Empty);
+        Project project = repo.GetProjectById(id)!;
+        var service = new BackupService(repo, configStore: new FixedConfigStore(database));
+        var snapshots = new SnapshotService(repo, new HashService());
+        var history = new List<(Backup Backup, string[] Manifest, string[] StoredManifest)>();
+
+        for (int generation = 0; generation < 3; generation++)
+        {
+            if (generation > 0)
+            {
+                string changed = Path.Combine(source, "files", "group-00", "file-0000.bin");
+                byte[] bytes = File.ReadAllBytes(changed);
+                bytes[0] ^= (byte)generation;
+                File.WriteAllBytes(changed, bytes);
+                File.SetLastWriteTimeUtc(changed, epoch.AddMinutes(generation * 5));
+                using (var stream = new FileStream(big, FileMode.Open, FileAccess.Write))
+                {
+                    stream.Position = generation * 1024 * 1024;
+                    stream.WriteByte((byte)(large[generation * 1024 * 1024] ^ 0xff));
+                }
+                File.SetLastWriteTimeUtc(big, epoch.AddMinutes(generation * 5));
+                string removed = Path.Combine(source, "files", $"group-{generation:D2}", $"file-{generation:D4}.bin");
+                File.Delete(removed);
+                string added = Path.Combine(source, "files", "group-00", $"new-{generation}.bin");
+                File.WriteAllText(added, $"new content for generation {generation}");
+                File.SetLastWriteTimeUtc(added, epoch.AddMinutes(generation * 5));
+            }
+
+            string[] expected = Manifest(source);
+            Assert.Equal(513, expected.Length);
+            BackupService.BackupRunResult run = await service.RunBackupAsync(
+                project, backups, isAuto: false, useArchiveMode: archiveMode, fullSnapshotHash: false);
+            Assert.False(run.Cancelled);
+            Assert.True(run.BackupId > 0);
+            Backup backup = repo.GetBackupById(run.BackupId)!;
+            Assert.DoesNotContain(history, entry => entry.Backup.SnapshotId == backup.SnapshotId);
+            await snapshots.HashMissingFilesAsync(project, backup.SnapshotId);
+            var verification = Assert.IsType<VerifyResult>(
+                await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(backup, backups));
+            Assert.Equal(expected.Length, verification.Checked);
+            Assert.Equal(expected.Length, verification.Passed);
+            Assert.Empty(verification.Failures);
+            string stored = ResolveStored(backup, backups);
+            history.Add((backup, expected, Manifest(stored)));
+            Assert.Equal(expected, Manifest(source));
+        }
+
+        string[] finalSource = Manifest(source);
+        foreach (var entry in history)
+        {
+            string stored = ResolveStored(entry.Backup, backups);
+            Assert.Equal(entry.StoredManifest, Manifest(stored));
+            var verification = Assert.IsType<VerifyResult>(
+                await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(entry.Backup, backups));
+            Assert.Equal(entry.Manifest.Length, verification.Passed);
+            Assert.Empty(verification.Failures);
+            string target = Directory.CreateDirectory(Path.Combine(root.Path, $"restore-{entry.Backup.SnapshotId}")).FullName;
+            await RestoreExecutionService.RestoreAsync(stored, target, null, ["files", "large.bin"], null, CancellationToken.None);
+            Assert.Equal(entry.Manifest, Manifest(target));
+            Assert.Equal(entry.StoredManifest, Manifest(stored));
+        }
+
+        Assert.Equal(finalSource, Manifest(source));
+        Assert.Equal(witnessBefore, Manifest(witness));
+    }
+
+    private static string ResolveStored(Backup backup, string root) =>
+        Path.IsPathFullyQualified(backup.Path) ? backup.Path : Path.Combine(root, backup.Path);
+
+    private static string[] Manifest(string root) =>
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .Select(path =>
+            {
+                using var stream = File.OpenRead(path);
+                return Path.GetRelativePath(root, path).Replace('\\', '/') + ":" + stream.Length + ":" +
+                    Convert.ToHexString(SHA256.HashData(stream));
+            })
+            .OrderBy(value => value, StringComparer.Ordinal)
+            .ToArray();
+
+    private sealed class FixedConfigStore(string database) : IAppConfigStore
+    {
+        private readonly AppConfig _config = new();
+        public bool WasConfigMissingOnFirstLoad => false;
+        public AppConfig GetSnapshot() => _config;
+        public AppConfig Load() => _config;
+        public void Save(AppConfig value) { }
+        public Task SaveAsync(AppConfig value, CancellationToken ct = default) => Task.CompletedTask;
+        public string GetDefaultDbPath() => database;
+        public string ResolveDbPath(AppConfig value = null) => database;
+    }
+}
