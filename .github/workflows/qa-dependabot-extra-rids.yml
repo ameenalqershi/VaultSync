@@ -46,7 +46,7 @@ jobs:
             for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
               test -s "$p/$f"
               file "$p/$f" | tee -a TestResults/architecture.txt
-              lipo -verify_arch x86_64 "$p/$f"
+              lipo "$p/$f" -verify_arch x86_64
               lipo -archs "$p/$f" | tee -a TestResults/architecture.txt
             done
           fi
