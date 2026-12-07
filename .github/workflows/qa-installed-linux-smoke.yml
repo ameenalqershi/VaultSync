@@ -1,0 +1,80 @@
+name: 1.9.0 Linux installed archive desktop smoke
+on:
+  push:
+    branches: ["qa/1.9.0-installed-linux-smoke"]
+permissions:
+  contents: read
+jobs:
+  install-and-launch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Prepare display and build packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils libice6 libsm6 libfontconfig1 libxrender1
+          mkdir -p TestResults
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -o "$RUNNER_TEMP/publish" -warnaserror -p:UseSharedCompilation=false -m:1
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$RUNNER_TEMP/publish/VaultSync.UI.runtimeconfig.json"
+          version="$(python3 -c 'import json; print(json.load(open("release/release-metadata.json"))["activeRelease"]["version"])')"
+          bash scripts/build_linux_release.sh "$version" x64 "$RUNNER_TEMP/publish"
+          sha256sum dist/linux/* > TestResults/package-sha256.txt
+          dpkg-deb -f "dist/linux/VaultSync-${version}-linux-x64.deb" Architecture | grep -x amd64
+          mkdir -p "$RUNNER_TEMP/extracted"
+          tar -xf "dist/linux/VaultSync-${version}-linux-x64.tar.gz" -C "$RUNNER_TEMP/extracted"
+      - name: Install archive as unprivileged user in disposable profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/smoke-home"
+          export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state" XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          bash "$RUNNER_TEMP/extracted/install.sh" | tee TestResults/install.log
+          test -x "$HOME/.local/bin/vaultsync"
+          test -f "$XDG_DATA_HOME/applications/io.github.atachelicopter.vaultsync.desktop"
+          cmp "$RUNNER_TEMP/publish/VaultSync.UI" "$XDG_DATA_HOME/io.github.atachelicopter.vaultsync/VaultSync.UI"
+          mkdir -p "$HOME/witness"
+          printf 'independent sentinel' > "$HOME/witness/unchanged.txt"
+          sha256sum "$HOME/witness/unchanged.txt" > TestResults/witness.sha256
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -euo pipefail -c '
+            "$HOME/.local/bin/vaultsync" > TestResults/application.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+            window=""
+            for attempt in $(seq 1 45); do
+              kill -0 "$pid"
+              window="$(xdotool search --onlyvisible --pid "$pid" 2>/dev/null | head -n1 || true)"
+              if [ -n "$window" ]; then break; fi
+              sleep 1
+            done
+            test -n "$window"
+            xwininfo -id "$window" > TestResults/window.txt
+            xdotool getwindowname "$window" >> TestResults/window.txt
+            sleep 5
+            kill -0 "$pid"
+            xwininfo -id "$window" | grep "Map State: IsViewable"
+            echo "Installed application displayed a visible window and remained alive." | tee TestResults/startup.txt
+          '
+          sha256sum -c TestResults/witness.sha256
+          bash "$RUNNER_TEMP/extracted/uninstall.sh" | tee TestResults/uninstall.log
+          test ! -e "$HOME/.local/bin/vaultsync"
+          test ! -e "$XDG_DATA_HOME/io.github.atachelicopter.vaultsync"
+          sha256sum -c TestResults/witness.sha256
+      - name: Preserve receipts only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-installed-smoke-receipts
+          path: TestResults/
+          if-no-files-found: warn
