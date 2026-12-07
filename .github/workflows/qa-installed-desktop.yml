@@ -121,7 +121,38 @@ jobs:
           plutil -lint "$bundle/Contents/Info.plist"
           exe="$bundle/Contents/MacOS/VaultSync.UI"
           test -x "$exe"
-          cmp "$RUNNER_TEMP/publish/VaultSync.UI" "$exe"
+          # The packaging script ad-hoc signs the apphost and Mach-O libraries.
+          # Compare the complete signed staging tree to the copied bundle, and
+          # independently compare the pre-signing managed payload and machine code.
+          python3 - "$PWD/dist/macos/staging/arm64/VaultSync.app" "$bundle" <<'PY'
+          import hashlib, pathlib, sys
+          def manifest(root):
+              root = pathlib.Path(root)
+              out = {}
+              for p in sorted(root.rglob("*")):
+                  key = p.relative_to(root).as_posix()
+                  if p.is_symlink():
+                      out[key] = ("symlink", str(p.readlink()))
+                  elif p.is_file():
+                      with p.open("rb") as f:
+                          out[key] = ("file", hashlib.file_digest(f, "sha256").hexdigest())
+                  elif p.is_dir():
+                      out[key] = ("dir",)
+              return out
+          a, b = map(manifest, sys.argv[1:])
+          assert a and a == b, "Signed staging and installed bundle differ"
+          print(f"Signed bundle manifest matched: {len(a)} entries")
+          PY
+          for f in VaultSync.UI.dll VaultSync.UI.deps.json VaultSync.UI.runtimeconfig.json; do
+            cmp "$RUNNER_TEMP/publish/$f" "$bundle/Contents/MacOS/$f"
+          done
+          for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
+            otool -s __TEXT __text "$RUNNER_TEMP/publish/$f" | tail -n +3 > "$RUNNER_TEMP/before-text"
+            otool -s __TEXT __text "$bundle/Contents/MacOS/$f" | tail -n +3 > "$RUNNER_TEMP/after-text"
+            test -s "$RUNNER_TEMP/before-text"
+            cmp "$RUNNER_TEMP/before-text" "$RUNNER_TEMP/after-text"
+          done
+          echo 'Signed bundle manifest, managed files and Mach-O text sections matched.' | tee TestResults/payload-comparison.txt
           python3 scripts/runtime_pack_audit.py --runtimeconfig "$bundle/Contents/MacOS/VaultSync.UI.runtimeconfig.json"
           for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
             lipo "$bundle/Contents/MacOS/$f" -verify_arch arm64
