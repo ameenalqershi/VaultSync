@@ -1,0 +1,87 @@
+name: 1.9.0 dependency advisory inventory reconciliation
+on:
+  push:
+    branches: ["qa/1.9.0-dependabot-advisories"]
+permissions:
+  contents: read
+jobs:
+  advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b9aeee6c61b479830487a078d8e4e6872f8b39d3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Restore exact candidate with all-package audit
+        run: |
+          test "$(git rev-parse HEAD)" = b9aeee6c61b479830487a078d8e4e6872f8b39d3
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+      - name: Reconcile full package inventory and filtered advisories
+        run: |
+          mkdir -p TestResults
+          dotnet list VaultSync.sln package --include-transitive --format json > TestResults/packages.json
+          dotnet list VaultSync.sln package --include-transitive --vulnerable --format json > TestResults/vulnerabilities.json
+          python3 - <<'PY'
+          import json, pathlib
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(message)
+          def load(name):
+              d = json.loads(pathlib.Path("TestResults", name).read_text())
+              require(d.get("version") == 1, "Unsupported JSON schema: " + name)
+              require(isinstance(d.get("projects"), list) and d["projects"], "Missing projects: " + name)
+              require(not d.get("problems"), "Report problems: " + name)
+              return d
+          def inventory(d, filtered):
+              result = {}
+              findings = []
+              for project in d["projects"]:
+                  path = project.get("path")
+                  require(isinstance(path, str) and path and path not in result, "Invalid or duplicate project")
+                  require(not project.get("problems"), "Project problems: " + path)
+                  frameworks = project.get("frameworks", [])
+                  require(isinstance(frameworks, list), "Invalid framework list: " + path)
+                  require(filtered or frameworks, "Missing full framework inventory: " + path)
+                  result[path] = {}
+                  for f in frameworks:
+                      name = f.get("framework")
+                      require(isinstance(name, str) and name and name not in result[path], "Invalid framework: " + path)
+                      require(not f.get("problems"), "Framework problems: " + path)
+                      packages = set()
+                      for field in ("topLevelPackages", "transitivePackages"):
+                          items = f.get(field, [])
+                          require(isinstance(items, list), "Invalid package list")
+                          for p in items:
+                              key = (p.get("id", "").lower(), p.get("resolvedVersion", ""))
+                              require(all(key), "Incomplete package identity")
+                              packages.add(key)
+                              advisories = p.get("vulnerabilities", [])
+                              require(isinstance(advisories, list), "Invalid vulnerabilities list")
+                              require(not filtered or advisories, "Filtered package without vulnerability data")
+                              for a in advisories:
+                                  findings.append({"project": path, "framework": name, "package": key[0], "version": key[1], "advisory": a})
+                      result[path][name] = packages
+              return result, findings
+          full, full_findings = inventory(load("packages.json"), False)
+          filtered, findings = inventory(load("vulnerabilities.json"), True)
+          require(full.keys() == filtered.keys(), "Filtered and full project inventories differ")
+          for path, frameworks in filtered.items():
+              for name, packages in frameworks.items():
+                  require(name in full[path] and packages <= full[path][name], "Filtered package not in full inventory")
+          summary = {"projects": len(full), "frameworks": sum(len(f) for f in full.values()), "packageOccurrences": sum(len(p) for f in full.values() for p in f.values()), "findings": findings + full_findings}
+          print(json.dumps(summary, indent=2))
+          pathlib.Path("TestResults/summary.json").write_text(json.dumps(summary, indent=2))
+          require(summary["packageOccurrences"] > 0, "Empty package inventory")
+          require(not summary["findings"], "Known vulnerable package findings require review")
+          PY
+      - name: Preserve reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: reconciled-dependency-advisories
+          path: TestResults/
+          if-no-files-found: warn
