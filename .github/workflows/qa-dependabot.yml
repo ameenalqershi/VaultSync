@@ -27,14 +27,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c24dc47d4e68ee73f57555beb7fe07e538945aa0
+          ref: b9aeee6c61b479830487a078d8e4e6872f8b39d3
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: "10.0.404"
       - name: Confirm exact source
         run: |
-          if ((git rev-parse HEAD) -ne 'c24dc47d4e68ee73f57555beb7fe07e538945aa0') { throw 'Wrong source revision' }
+          if ((git rev-parse HEAD) -ne 'b9aeee6c61b479830487a078d8e4e6872f8b39d3') { throw 'Wrong source revision' }
           dotnet --info
           New-Item -ItemType Directory -Force TestResults | Out-Null
       - name: Native package version availability
