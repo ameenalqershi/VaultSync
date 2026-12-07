@@ -1,0 +1,109 @@
+name: Beta 3 published Core and UI binary recovery qualification
+on:
+  push:
+    branches: ["qa/beta3-published-recovery-binaries"]
+permissions:
+  contents: read
+env:
+  RELEASE_URL: https://github.com/ATAC-Helicopter/VaultSync/releases/download/v1.9.0-beta.3
+jobs:
+  recovery:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2906df71d0cb318f91743eb8acd19ea80800eb15
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build only the test harness from the Beta 3 source and additional tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '2906df71d0cb318f91743eb8acd19ea80800eb15') { throw 'Wrong source revision' }
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Download exact published Linux tarball and extract binaries
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/beta-extracted"
+          asset="$RUNNER_TEMP/beta.tar.gz"
+          curl --fail --location --retry 3 "$RELEASE_URL/VaultSync-1.9.0-beta.3-linux-x64.tar.gz" -o "$asset"
+          echo "be1d64aed24eb211efcf8ae15e5963a5b73225c3ebc8ab84cb60e0f12836e7aa  $asset" | sha256sum -c
+          tar -xf "$asset" -C "$RUNNER_TEMP/beta-extracted"
+          mapfile -t files < <(find "$RUNNER_TEMP/beta-extracted" -type f -name VaultSync.Core.dll)
+          test "${#files[@]}" = 1
+          echo "VS_PUBLISHED_DIR=$(dirname "${files[0]}")" >> "$GITHUB_ENV"
+      - name: Download and install exact published Windows package
+        if: runner.os == 'Windows'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = Join-Path $env:RUNNER_TEMP 'beta.exe'
+          Invoke-WebRequest "$env:RELEASE_URL/VaultSync-Setup-1.9.0-beta.3.exe" -OutFile $asset
+          if ((Get-FileHash $asset).Hash -ne '3f24e397ad956ede832c405d8bb8cff0f1d73b91b60b2b9faab74604cd14ef2b') { throw 'Published asset mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'beta-install'
+          $p = Start-Process $asset -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="{0}"' -f $root)) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install exit $($p.ExitCode)" }
+          "VS_PUBLISHED_DIR=$root" >> $env:GITHUB_ENV
+      - name: Download and copy exact published macOS package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            arm64) name=apple-silicon; hash=e173edd32968e18d283d554b8d08908a239185d1c088931d1d2be329713e0c08 ;;
+            x86_64) name=intel; hash=e4149a4afa8bb7bf77bde7497532772dde4653250228b96f83b4778814d7077b ;;
+            *) exit 1 ;;
+          esac
+          dmg="$RUNNER_TEMP/beta.dmg"
+          curl --fail --location --retry 3 "$RELEASE_URL/VaultSync-1.9.0-beta.3-macos-$name.dmg" -o "$dmg"
+          echo "$hash  $dmg" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/vs-mount"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$RUNNER_TEMP/vs-mount"
+          trap 'hdiutil detach "$RUNNER_TEMP/vs-mount"' EXIT
+          ditto "$RUNNER_TEMP/vs-mount/VaultSync.app" "$RUNNER_TEMP/VaultSync.app"
+          codesign --verify --deep --strict "$RUNNER_TEMP/VaultSync.app"
+          echo "VS_PUBLISHED_DIR=$RUNNER_TEMP/VaultSync.app/Contents/MacOS" >> "$GITHUB_ENV"
+      - name: Replace only the two tested assemblies with published files and assert actual loaded SHA256
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $test = 'tests/VaultSync.Core.Tests/bin/Release/net10.0'
+          $receipts = @()
+          foreach ($name in @('VaultSync.Core.dll','VaultSync.UI.dll')) {
+            $src = Join-Path $env:VS_PUBLISHED_DIR $name
+            $dst = Join-Path $test $name
+            if (!(Test-Path $src -PathType Leaf) -or !(Test-Path $dst -PathType Leaf)) { throw "Missing $name" }
+            $hash = (Get-FileHash $src).Hash
+            $receipts += [pscustomobject]@{ file=$name; publishedSHA256=$hash; harnessBuildSHA256=(Get-FileHash $dst).Hash }
+            Copy-Item $src $dst -Force
+            if ((Get-FileHash $dst).Hash -ne $hash) { throw "Copy mismatch $name" }
+            if ($name -eq 'VaultSync.Core.dll') { $env:VS_PUBLISHED_CORE_SHA256=$hash } else { $env:VS_PUBLISHED_UI_SHA256=$hash }
+          }
+          $receipts | ConvertTo-Json | Set-Content TestResults/published-binary-hashes.json
+          dotnet vstest "$test/VaultSync.Core.Tests.dll" '--TestCaseFilter:FullyQualifiedName~PublishedBetaRecoveryQualificationTests' '--logger:trx;LogFileName=published-recovery.trx' "--ResultsDirectory:$PWD/TestResults"
+          $testExit = $LASTEXITCODE
+          foreach ($item in $receipts) {
+            if ((Get-FileHash (Join-Path $test $item.file)).Hash -ne $item.publishedSHA256) { throw "Tested binary changed: $($item.file)" }
+          }
+          if ($testExit -ne 0) { exit $testExit }
+          'Three generations folder and ZIP, independent manifests, historical restore; loaded Core and UI hashes asserted. Test harness runtime/dependencies, not installed UI end-to-end.' | Set-Content TestResults/summary.txt
+      - name: Preserve test receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-published-recovery-${{ matrix.os }}
+          path: TestResults/
+          if-no-files-found: warn
