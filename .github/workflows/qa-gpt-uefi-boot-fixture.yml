@@ -1,0 +1,198 @@
+name: 1.9.0 synthetic UEFI boot after GPT reconstruction
+on:
+  push:
+    branches: ["qa/1.9.0-gpt-uefi-boot-fixture"]
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Create synthetic regular-file GPT and ext4 fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdisk e2fsprogs dosfstools mtools grub-efi-amd64-bin grub-common qemu-system-x86 ovmf
+          mkdir -p TestResults qa/GptImageProbe
+          root="$(mktemp -d "$RUNNER_TEMP/gpt-fixture.XXXXXXXX")"
+          echo "FIXTURE_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir "$root/files"
+          printf 'independent ext4 witness\n' > "$root/files/witness.txt"
+          python3 - "$root/files/payload.bin" <<'PY'
+          import pathlib, random, sys
+          pathlib.Path(sys.argv[1]).write_bytes(random.Random(19059).randbytes(2*1024*1024))
+          PY
+          truncate -s 32M "$root/partition.ext4"
+          test -f "$root/partition.ext4" && test ! -L "$root/partition.ext4"
+          mkfs.ext4 -q -F -d "$root/files" "$root/partition.ext4"
+          e2fsck -fn "$root/partition.ext4" | tee TestResults/source-ext4.txt
+          truncate -s 128M "$root/source.raw"
+          test -f "$root/source.raw" && test ! -L "$root/source.raw"
+          sgdisk --clear --new=1:2048:67583 --typecode=1:8300 --change-name=1:fixture --new=2:69632:200703 --typecode=2:ef00 --change-name=2:EFI "$root/source.raw"
+          dd if="$root/partition.ext4" of="$root/source.raw" bs=512 seek=2048 conv=notrunc status=none
+          truncate -s 64M "$root/esp.fat"
+          mkfs.fat -F 32 "$root/esp.fat"
+          printf 'serial --unit=0 --speed=115200\nterminal_output serial\necho VAULTSYNC_SYNTHETIC_UEFI_BOOT_OK\nhalt\n' > "$root/grub.cfg"
+          grub-mkstandalone -O x86_64-efi -o "$root/BOOTX64.EFI" "boot/grub/grub.cfg=$root/grub.cfg"
+          mmd -i "$root/esp.fat" ::/EFI ::/EFI/BOOT
+          mcopy -i "$root/esp.fat" "$root/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+          dd if="$root/esp.fat" of="$root/source.raw" bs=512 seek=69632 conv=notrunc status=none
+          sgdisk --verify "$root/source.raw" | tee TestResults/source-gpt.txt
+          sha256sum "$root/source.raw" "$root/partition.ext4" "$root/files/witness.txt" "$root/files/payload.bin" > TestResults/source-sha256.txt
+          chmod a-w "$root/source.raw"
+      - name: Compile and execute existing Core capture and reconstruction services
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > qa/GptImageProbe/GptImageProbe.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../../src/VaultSync.Core/VaultSync.Core.csproj" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > qa/GptImageProbe/Program.cs <<'EOF'
+          using System.Security.Cryptography;
+          using VaultSync.Core.Models;
+          using VaultSync.Core.Services;
+
+          static void Check(bool condition, string reason)
+          {
+              if (!condition) throw new InvalidOperationException(reason);
+          }
+          static string Hash(string path)
+          {
+              using var stream = File.OpenRead(path);
+              return Convert.ToHexStringLower(SHA256.HashData(stream));
+          }
+          static void Cleanup(string? path)
+          {
+              if (path is not null) Directory.Delete(path, true);
+          }
+
+          string root = args[0];
+          string sourcePath = Path.Combine(root, "source.raw");
+          string expected = Hash(sourcePath);
+          using var source = File.OpenRead(sourcePath);
+          ulong capacity = (ulong)source.Length;
+          var partId = Guid.NewGuid();
+          var request = new DiskImageGptFileCaptureRequest(
+              new(Guid.NewGuid(), Guid.NewGuid(), partId, 1, capacity, 512),
+              Guid.NewGuid(), Guid.NewGuid(), 512, "1.9.0-beta.3",
+              "ed9d89b0289681e004bf981a828ad66431009e6f");
+          var inspection = await DiskImageGptInspectionService.InspectAsync(source, capacity, 512);
+          Check(inspection.State == DiskImageGptInspectionState.LayoutInspected && inspection.Layout?.Partitions.Count == 2, "GPT inspection failed");
+          Check(source.Position == 0, "Inspection did not preserve stream position");
+          var capture = await DiskImageFileCaptureService.CaptureGptFixtureAsync(request, source);
+          DiskImageFileReconstructionAssessment? reconstructed = null;
+          DiskImageFileReconstructionAssessment? rejected = null;
+          try
+          {
+              Check(capture.State == DiskImageFileCaptureState.FileFixtureCaptured, capture.Reason);
+              Check(capture.WrittenBytes == capacity, "Capture length");
+              string metadataPath = Path.Combine(capture.Workspace!, DiskImageFileCaptureService.MetadataFileName);
+              string payloadPath = Path.Combine(capture.Workspace!, DiskImageFileCaptureService.PayloadFileName);
+              using (var metadata = File.OpenRead(metadataPath))
+              using (var payload = File.OpenRead(payloadPath))
+              {
+                  var verification = await DiskImageManifestVerificationService.VerifyAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(verification.State == DiskImageManifestVerificationState.ContentVerified, verification.Reason);
+                  Check(verification.DeclaredOrigin?.Layout.DiskId == inspection.Layout!.DiskId, "Origin disk identity mismatch");
+                  metadata.Position = 0;
+                  payload.Position = 0;
+                  reconstructed = await DiskImageFileReconstructionService.ReconstructAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(reconstructed.State == DiskImageFileReconstructionState.FileFixtureReconstructed, reconstructed.Reason);
+              }
+              string restored = Path.Combine(reconstructed.Workspace!, DiskImageFileReconstructionService.OutputFileName);
+              Check(reconstructed.ContentSha256 == expected && Hash(restored) == expected, "Reconstruction SHA-256 mismatch");
+              File.Copy(restored, Path.Combine(root, "restored.raw"));
+              string tampered = Path.Combine(root, "tampered.raw");
+              File.Copy(payloadPath, tampered);
+              using (var f = File.Open(tampered, FileMode.Open, FileAccess.ReadWrite))
+              {
+                  f.Position = 2 * 1024 * 1024;
+                  int value = f.ReadByte();
+                  Check(value >= 0, "Fault offset missing");
+                  f.Position--;
+                  f.WriteByte((byte)(value ^ 1));
+              }
+              using (var metadata = File.OpenRead(metadataPath))
+              using (var payload = File.OpenRead(tampered))
+              {
+                  rejected = await DiskImageFileReconstructionService.ReconstructAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(rejected.State == DiskImageFileReconstructionState.Corrupt, rejected.Reason);
+                  Check(rejected.Workspace is null || !File.Exists(Path.Combine(rejected.Workspace, DiskImageFileReconstructionService.OutputFileName)), "Corrupt payload produced output");
+              }
+              Check(Hash(sourcePath) == expected, "Source changed");
+              Console.WriteLine($"GPT fixture roundtrip verified: {capacity} bytes, SHA256={expected}; corrupt payload rejected");
+          }
+          finally
+          {
+              Cleanup(rejected?.Workspace);
+              Cleanup(reconstructed?.Workspace);
+              Cleanup(capture.Workspace);
+          }
+          EOF
+          dotnet run --project qa/GptImageProbe/GptImageProbe.csproj -c Release -p:TreatWarningsAsErrors=true -- "$FIXTURE_ROOT" | tee TestResults/core-roundtrip.txt
+      - name: Independently verify reconstructed partition and filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$FIXTURE_ROOT/restored.raw"
+          cmp "$FIXTURE_ROOT/source.raw" "$FIXTURE_ROOT/restored.raw"
+          sgdisk --verify "$FIXTURE_ROOT/restored.raw" | tee TestResults/restored-gpt.txt
+          dd if="$FIXTURE_ROOT/restored.raw" of="$FIXTURE_ROOT/restored.ext4" bs=512 skip=2048 count=65536 status=none
+          cmp "$FIXTURE_ROOT/partition.ext4" "$FIXTURE_ROOT/restored.ext4"
+          e2fsck -fn "$FIXTURE_ROOT/restored.ext4" | tee TestResults/restored-ext4.txt
+          debugfs -R "dump /witness.txt $FIXTURE_ROOT/recovered-witness.txt" "$FIXTURE_ROOT/restored.ext4"
+          debugfs -R "dump /payload.bin $FIXTURE_ROOT/recovered-payload.bin" "$FIXTURE_ROOT/restored.ext4"
+          cmp "$FIXTURE_ROOT/files/witness.txt" "$FIXTURE_ROOT/recovered-witness.txt"
+          cmp "$FIXTURE_ROOT/files/payload.bin" "$FIXTURE_ROOT/recovered-payload.bin"
+          sha256sum -c TestResults/source-sha256.txt
+          sha256sum "$FIXTURE_ROOT/restored.raw" "$FIXTURE_ROOT/restored.ext4" "$FIXTURE_ROOT/recovered-witness.txt" "$FIXTURE_ROOT/recovered-payload.bin" > TestResults/restored-sha256.txt
+          echo 'Regular-file GPT and ext4 filesystem verified independently; no block devices, mounts or boot.' | tee TestResults/summary.txt
+      - name: Boot source and reconstructed synthetic EFI program in isolated QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          code=/usr/share/OVMF/OVMF_CODE_4M.fd
+          vars=/usr/share/OVMF/OVMF_VARS_4M.fd
+          test -f "$code" && test -f "$vars"
+          for image in source restored; do
+            cp "$vars" "$FIXTURE_ROOT/$image-vars.fd"
+            before="$(sha256sum "$FIXTURE_ROOT/$image.raw")"
+            set +e
+            timeout --kill-after=5s 90s qemu-system-x86_64 -machine q35,accel=tcg -m 256 -nodefaults -no-reboot -display none -monitor none -net none -serial "file:TestResults/$image-boot.log" -drive "if=pflash,format=raw,readonly=on,file=$code" -drive "if=pflash,format=raw,file=$FIXTURE_ROOT/$image-vars.fd" -drive "if=virtio,format=raw,readonly=on,file=$FIXTURE_ROOT/$image.raw"
+            status=$?
+            set -e
+            test "$status" = 0 || test "$status" = 124
+            grep -F 'VAULTSYNC_SYNTHETIC_UEFI_BOOT_OK' "TestResults/$image-boot.log"
+            test "$(sha256sum "$FIXTURE_ROOT/$image.raw")" = "$before"
+          done
+          echo 'Both synthetic EFI programs executed on emulated UEFI with read-only images and networking disabled. Not an OS boot or recovery-media qualification.' | tee TestResults/boot-summary.txt
+      - name: Preserve receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpt-uefi-fixture-receipts
+          path: TestResults/
+          if-no-files-found: warn
