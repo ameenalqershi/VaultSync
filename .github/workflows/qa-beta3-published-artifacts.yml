@@ -1,0 +1,235 @@
+name: Beta 3 published artifact integrity and installed desktop qualification
+on:
+  push:
+    branches: ["qa/beta3-published-artifacts"]
+permissions:
+  contents: read
+env:
+  RELEASE_URL: https://github.com/ATAC-Helicopter/VaultSync/releases/download/v1.9.0-beta.3
+jobs:
+  integrity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Download and verify every published asset against GitHub release digests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults "$RUNNER_TEMP/assets"
+          cd "$RUNNER_TEMP/assets"
+          cat > expected.sha256 <<'EOF'
+          5fc7e0cfea451c71960538a9f0bce2792e897e0ba810076663b0927f137c6602  VaultSync-1.9.0-beta.3-linux-arm64.deb
+          25df9382dd35b23b54ffdc4c87e3d33814a962b7c44de5d99e14c6e6477a78df  VaultSync-1.9.0-beta.3-linux-arm64.tar.gz
+          94d1fe40e0fcb353546bc0f4745b9ef74d10918aa9dd8f4f1529f0513d81233b  VaultSync-1.9.0-beta.3-linux-x64.AppImage
+          4a8efff8bdf13650b9f085ee5bc25b3f3d1dfdf0d480b843a6b3b49ff46a4529  VaultSync-1.9.0-beta.3-linux-x64.deb
+          be1d64aed24eb211efcf8ae15e5963a5b73225c3ebc8ab84cb60e0f12836e7aa  VaultSync-1.9.0-beta.3-linux-x64.tar.gz
+          e173edd32968e18d283d554b8d08908a239185d1c088931d1d2be329713e0c08  VaultSync-1.9.0-beta.3-macos-apple-silicon.dmg
+          e4149a4afa8bb7bf77bde7497532772dde4653250228b96f83b4778814d7077b  VaultSync-1.9.0-beta.3-macos-intel.dmg
+          b465676f285c0ef1c5020c603c141038d4cd3a53c5559a6c8ae85d1b616c3840  vaultsync-patch-linux-arm64.json
+          49326120bbd5476c71786c79852ef22fa42ebe9caab2697deb1630a03330281f  vaultsync-patch-linux-arm64.zip
+          2e44c129a9f949e25ab71c244d27e2164e02064b841f24d137b7ab6a3834991f  vaultsync-patch-linux-x64.json
+          bc656a7f36ef95f9207a0f2999ec235a93882c5fb1d3b6c357c6253a6587fff4  vaultsync-patch-linux-x64.zip
+          c53a140e18e368e90adac11ee3443e186786166c59112d271e25b0bbd48072d9  vaultsync-patch-macos-apple-silicon.json
+          6f7c8a6761ef4f5c67d9c17a972987fa2dafa277b3b9f1607f1970ea47b63483  vaultsync-patch-macos-apple-silicon.zip
+          aca3721ae1f153884b355b8923c8bad3d01f6d2981649437f7ce0bc7fd13c8eb  vaultsync-patch-macos-intel.json
+          684b6c328fe882f788770577e3aadcc48b5a1ff69bd9d9a28edb9a5a9adbe086  vaultsync-patch-macos-intel.zip
+          4eb5ea30ab0930ead0be434c5cfdad9368117a905f095d49b1594be408aa9e95  vaultsync-patch-windows.json
+          9f1894237f6a5a28ef13ef81496f2775a768dc084cb53a155ff80d2e8ad7c427  vaultsync-patch-windows.zip
+          d58f4086ae78bf8abb0de2ccb5880db40976fe4e9bf6cce3be9b2ebf098ff8bd  vaultsync-release-manifest.json
+          3f24e397ad956ede832c405d8bb8cff0f1d73b91b60b2b9faab74604cd14ef2b  VaultSync-Setup-1.9.0-beta.3.exe
+          EOF
+          while read -r hash name; do
+            curl --fail --location --retry 3 --max-time 240 "$RELEASE_URL/$name" -o "$name"
+          done < expected.sha256
+          sha256sum -c expected.sha256 | tee "$GITHUB_WORKSPACE/TestResults/asset-verification.txt"
+          cp expected.sha256 "$GITHUB_WORKSPACE/TestResults/"
+          python3 - <<'PY' | tee "$GITHUB_WORKSPACE/TestResults/manifest-inventory.txt"
+          import json, pathlib, zipfile
+          p=pathlib.Path(".")
+          m=json.loads((p/"vaultsync-release-manifest.json").read_text())
+          print("Release manifest keys:", sorted(m))
+          for f in sorted(p.glob("vaultsync-patch-*.zip")):
+              with zipfile.ZipFile(f) as z:
+                  assert z.testzip() is None, f
+                  print(f.name, "CRC verified:",len(z.infolist()),"entries")
+          PY
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-release-integrity
+          path: TestResults/
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [tar.gz, deb, AppImage]
+    steps:
+      - name: Install display dependencies and download published package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults "$RUNNER_TEMP/assets"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-utils libice6 libsm6 libfontconfig1 libxrender1
+          name="VaultSync-1.9.0-beta.3-linux-x64.${{ matrix.package }}"
+          cd "$RUNNER_TEMP/assets"
+          curl --fail --location --retry 3 "$RELEASE_URL/$name" -o "$name"
+          case "$name" in
+            *.tar.gz) hash=be1d64aed24eb211efcf8ae15e5963a5b73225c3ebc8ab84cb60e0f12836e7aa ;;
+            *.deb) hash=4a8efff8bdf13650b9f085ee5bc25b3f3d1dfdf0d480b843a6b3b49ff46a4529 ;;
+            *.AppImage) hash=94d1fe40e0fcb353546bc0f4745b9ef74d10918aa9dd8f4f1529f0513d81233b ;;
+          esac
+          printf '%s  %s\n' "$hash" "$name" | sha256sum -c | tee "$GITHUB_WORKSPACE/TestResults/asset-verification.txt"
+      - name: Run the actual published package in an isolated profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export HOME="$RUNNER_TEMP/beta-home"
+          export XDG_DATA_HOME="$HOME/data" XDG_CONFIG_HOME="$HOME/config" XDG_CACHE_HOME="$HOME/cache" XDG_STATE_HOME="$HOME/state" XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$HOME/witness"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          printf 'independent sentinel' > "$HOME/witness/unchanged.txt"
+          sha256sum "$HOME/witness/unchanged.txt" > TestResults/witness.sha256
+          asset="$RUNNER_TEMP/assets/VaultSync-1.9.0-beta.3-linux-x64.${{ matrix.package }}"
+          case "${{ matrix.package }}" in
+            tar.gz)
+              mkdir "$RUNNER_TEMP/extracted"
+              tar -xf "$asset" -C "$RUNNER_TEMP/extracted"
+              bash "$RUNNER_TEMP/extracted/install.sh" | tee TestResults/install.log
+              export APP="$HOME/.local/bin/vaultsync" ;;
+            deb)
+              test "$(dpkg-deb -f "$asset" Architecture)" = amd64
+              dpkg-deb -c "$asset" > TestResults/deb-inventory.txt
+              sudo apt-get install -y "$asset" | tee TestResults/install.log
+              export APP="$(command -v vaultsync)" ;;
+            AppImage)
+              chmod +x "$asset"
+              export APP="$asset"
+              # Hosted runners may lack FUSE; exercise the original AppImage via its own runtime.
+              export APPIMAGE_EXTRACT_AND_RUN=1 ;;
+          esac
+          test -x "$APP"
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -euo pipefail -c '
+            "$APP" > TestResults/application.log 2>&1 &
+            pid=$!
+            trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+            window=""
+            for attempt in $(seq 1 60); do
+              kill -0 "$pid"
+              window="$(xdotool search --onlyvisible --name "VaultSync" 2>/dev/null | head -n1 || true)"
+              if [ -n "$window" ]; then break; fi
+              sleep 1
+            done
+            test -n "$window"
+            xwininfo -id "$window" | tee TestResults/window.txt
+            sleep 15
+            kill -0 "$pid"
+            xwininfo -id "$window" | grep "Map State: IsViewable"
+          '
+          sha256sum -c TestResults/witness.sha256
+          if [[ "${{ matrix.package }}" == tar.gz ]]; then
+            bash "$RUNNER_TEMP/extracted/uninstall.sh" | tee TestResults/uninstall.log
+            test ! -e "$HOME/.local/bin/vaultsync"
+          elif [[ "${{ matrix.package }}" == deb ]]; then
+            package="$(dpkg-deb -f "$asset" Package)"
+            sudo apt-get remove -y "$package" | tee TestResults/uninstall.log
+            ! dpkg-query -W -f='${Status}' "$package" 2>/dev/null | grep -q 'install ok installed'
+          fi
+          sha256sum -c TestResults/witness.sha256
+          echo 'Published package started and displayed a window; no backup/restore claim.' | tee TestResults/summary.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-linux-${{ matrix.package }}
+          path: TestResults/
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download, verify, install and launch published Windows installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          $setup = Join-Path $env:RUNNER_TEMP 'VaultSync-Setup-1.9.0-beta.3.exe'
+          Invoke-WebRequest "$env:RELEASE_URL/VaultSync-Setup-1.9.0-beta.3.exe" -OutFile $setup
+          if ((Get-FileHash $setup).Hash -ne '3f24e397ad956ede832c405d8bb8cff0f1d73b91b60b2b9faab74604cd14ef2b') { throw 'Published SHA256 mismatch' }
+          Get-FileHash $setup | ConvertTo-Json | Set-Content TestResults/asset-hash.json
+          $root = Join-Path $env:RUNNER_TEMP 'beta3-install'
+          $witness = Join-Path $env:RUNNER_TEMP 'beta-witness.txt'
+          'independent sentinel' | Set-Content $witness
+          $hash = (Get-FileHash $witness).Hash
+          $p = Start-Process $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="{0}"' -f $root),('/LOG="{0}"' -f "$PWD/TestResults/install.log")) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install exit $($p.ExitCode)" }
+          $exe = Join-Path $root 'VaultSync.UI.exe'
+          if (!(Test-Path $exe -PathType Leaf)) { throw 'Installed executable missing' }
+          $app = Start-Process $exe -PassThru -RedirectStandardOutput "$PWD/TestResults/app.stdout" -RedirectStandardError "$PWD/TestResults/app.stderr"
+          try {
+            $visible = $false
+            for ($i=0; $i -lt 60; $i++) {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Application exited: $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $visible = $true; break }
+            }
+            if (!$visible) { throw 'No main window' }
+            $app.MainWindowTitle | Set-Content TestResults/window-title.txt
+            Start-Sleep -Seconds 15
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Application exited after window creation' }
+          } finally {
+            if (!$app.HasExited) { $app.CloseMainWindow() | Out-Null; if (!$app.WaitForExit(5000)) { Stop-Process -Id $app.Id -Force } }
+          }
+          $uninstall = @(Get-ChildItem $root/unins*.exe)
+          if ($uninstall.Count -ne 1) { throw 'Unexpected uninstaller inventory' }
+          $u = Start-Process $uninstall[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="{0}"' -f "$PWD/TestResults/uninstall.log")) -PassThru -Wait
+          if ($u.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Uninstall failed' }
+          if ((Get-FileHash $witness).Hash -ne $hash) { throw 'Independent witness changed' }
+          'Published installer ran, window created, uninstall preserved witness.' | Set-Content TestResults/summary.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-windows-installed
+          path: TestResults/
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [apple-silicon, intel]
+    steps:
+      - name: Verify actual published DMG and copied application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p TestResults "$RUNNER_TEMP/vs-mount" "$RUNNER_TEMP/vs-apps"
+          name="VaultSync-1.9.0-beta.3-macos-${{ matrix.arch }}.dmg"
+          dmg="$RUNNER_TEMP/$name"
+          curl --fail --location --retry 3 "$RELEASE_URL/$name" -o "$dmg"
+          case "${{ matrix.arch }}" in
+            apple-silicon) hash=e173edd32968e18d283d554b8d08908a239185d1c088931d1d2be329713e0c08; arch=arm64 ;;
+            intel) hash=e4149a4afa8bb7bf77bde7497532772dde4653250228b96f83b4778814d7077b; arch=x86_64 ;;
+          esac
+          printf '%s  %s\n' "$hash" "$dmg" | shasum -a 256 -c | tee TestResults/asset-verification.txt
+          hdiutil verify "$dmg" | tee TestResults/dmg-verify.txt
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$RUNNER_TEMP/vs-mount"
+          trap 'hdiutil detach "$RUNNER_TEMP/vs-mount" || true' EXIT
+          ditto "$RUNNER_TEMP/vs-mount/VaultSync.app" "$RUNNER_TEMP/vs-apps/VaultSync.app"
+          bundle="$RUNNER_TEMP/vs-apps/VaultSync.app"
+          codesign --verify --deep --strict "$bundle"
+          plutil -lint "$bundle/Contents/Info.plist"
+          for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
+            lipo "$bundle/Contents/MacOS/$f" -verify_arch "$arch"
+            file "$bundle/Contents/MacOS/$f" | tee -a TestResults/architecture.txt
+          done
+          echo 'Published DMG verified and copied; signature and architecture passed; no GUI claim.' | tee TestResults/summary.txt
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-macos-${{ matrix.arch }}
+          path: TestResults/
