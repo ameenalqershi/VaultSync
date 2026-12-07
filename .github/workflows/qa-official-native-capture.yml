@@ -101,7 +101,7 @@ jobs:
           qemu-system-x86_64 -machine q35,accel=tcg -m 2048 -smp 2 -nodefaults -no-reboot -display none -device VGA -monitor none -net none -serial file:TestResults/recovery-boot.log -qmp "unix:$MEDIA_ROOT/qmp.sock,server=on,wait=off" -drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" -drive "if=pflash,format=raw,file=$MEDIA_ROOT/boot-vars.fd" -drive "if=virtio,format=raw,readonly=on,file=$MEDIA_ROOT/recovery.raw" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-0.ext4" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-1.ext4" -drive "if=none,id=source,format=raw,readonly=on,file=$MEDIA_ROOT/source.raw" -device virtio-blk-pci,drive=source,serial=VSQASOURCE &
           vm=$!
           trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true' EXIT
-          python3 - <<'PY'
+          /usr/bin/python3 - <<'PY'
           import json, os, pathlib, socket, time
           root = pathlib.Path(os.environ["MEDIA_ROOT"])
           log = pathlib.Path("TestResults/recovery-boot.log")
