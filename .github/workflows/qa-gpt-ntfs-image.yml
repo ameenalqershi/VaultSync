@@ -1,0 +1,174 @@
+name: 1.9.0 independent GPT ntfs image reconstruction
+on:
+  push:
+    branches: ["qa/1.9.0-gpt-ntfs-image"]
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Create synthetic regular-file GPT and ntfs fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gdisk ntfs-3g
+          mkdir -p TestResults qa/GptImageProbe
+          root="$(mktemp -d "$RUNNER_TEMP/gpt-fixture.XXXXXXXX")"
+          echo "FIXTURE_ROOT=$root" >> "$GITHUB_ENV"
+          mkdir "$root/files"
+          printf 'independent ntfs witness\n' > "$root/files/witness.txt"
+          python3 - "$root/files/payload.bin" <<'PY'
+          import pathlib, random, sys
+          pathlib.Path(sys.argv[1]).write_bytes(random.Random(19059).randbytes(2*1024*1024))
+          PY
+          truncate -s 32M "$root/partition.ntfs"
+          test -f "$root/partition.ntfs" && test ! -L "$root/partition.ntfs"
+          mkntfs -F -Q -L VaultSyncFixture "$root/partition.ntfs"
+          ntfscp -f "$root/partition.ntfs" "$root/files/witness.txt" /witness.txt
+          ntfscp -f "$root/partition.ntfs" "$root/files/payload.bin" /payload.bin
+          ntfsfix -n "$root/partition.ntfs" | tee TestResults/source-ntfs.txt
+          truncate -s 64M "$root/source.raw"
+          test -f "$root/source.raw" && test ! -L "$root/source.raw"
+          sgdisk --clear --new=1:2048:67583 --typecode=1:0700 --change-name=1:fixture "$root/source.raw"
+          dd if="$root/partition.ntfs" of="$root/source.raw" bs=512 seek=2048 conv=notrunc status=none
+          sgdisk --verify "$root/source.raw" | tee TestResults/source-gpt.txt
+          sha256sum "$root/source.raw" "$root/partition.ntfs" "$root/files/witness.txt" "$root/files/payload.bin" > TestResults/source-sha256.txt
+          chmod a-w "$root/source.raw"
+      - name: Compile and execute existing Core capture and reconstruction services
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > qa/GptImageProbe/GptImageProbe.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+            <ItemGroup>
+              <ProjectReference Include="../../src/VaultSync.Core/VaultSync.Core.csproj" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cat > qa/GptImageProbe/Program.cs <<'EOF'
+          using System.Security.Cryptography;
+          using VaultSync.Core.Models;
+          using VaultSync.Core.Services;
+
+          static void Check(bool condition, string reason)
+          {
+              if (!condition) throw new InvalidOperationException(reason);
+          }
+          static string Hash(string path)
+          {
+              using var stream = File.OpenRead(path);
+              return Convert.ToHexStringLower(SHA256.HashData(stream));
+          }
+          static void Cleanup(string? path)
+          {
+              if (path is not null) Directory.Delete(path, true);
+          }
+
+          string root = args[0];
+          string sourcePath = Path.Combine(root, "source.raw");
+          string expected = Hash(sourcePath);
+          using var source = File.OpenRead(sourcePath);
+          ulong capacity = (ulong)source.Length;
+          var partId = Guid.NewGuid();
+          var request = new DiskImageGptFileCaptureRequest(
+              new(Guid.NewGuid(), Guid.NewGuid(), partId, 1, capacity, 512),
+              Guid.NewGuid(), Guid.NewGuid(), 512, "1.9.0-beta.3",
+              "ed9d89b0289681e004bf981a828ad66431009e6f");
+          var inspection = await DiskImageGptInspectionService.InspectAsync(source, capacity, 512);
+          Check(inspection.State == DiskImageGptInspectionState.LayoutInspected && inspection.Layout?.Partitions.Count == 1, "GPT inspection failed");
+          Check(source.Position == 0, "Inspection did not preserve stream position");
+          var capture = await DiskImageFileCaptureService.CaptureGptFixtureAsync(request, source);
+          DiskImageFileReconstructionAssessment? reconstructed = null;
+          DiskImageFileReconstructionAssessment? rejected = null;
+          try
+          {
+              Check(capture.State == DiskImageFileCaptureState.FileFixtureCaptured, capture.Reason);
+              Check(capture.WrittenBytes == capacity, "Capture length");
+              string metadataPath = Path.Combine(capture.Workspace!, DiskImageFileCaptureService.MetadataFileName);
+              string payloadPath = Path.Combine(capture.Workspace!, DiskImageFileCaptureService.PayloadFileName);
+              using (var metadata = File.OpenRead(metadataPath))
+              using (var payload = File.OpenRead(payloadPath))
+              {
+                  var verification = await DiskImageManifestVerificationService.VerifyAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(verification.State == DiskImageManifestVerificationState.ContentVerified, verification.Reason);
+                  Check(verification.DeclaredOrigin?.Layout.DiskId == inspection.Layout!.DiskId, "Origin disk identity mismatch");
+                  metadata.Position = 0;
+                  payload.Position = 0;
+                  reconstructed = await DiskImageFileReconstructionService.ReconstructAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(reconstructed.State == DiskImageFileReconstructionState.FileFixtureReconstructed, reconstructed.Reason);
+              }
+              string restored = Path.Combine(reconstructed.Workspace!, DiskImageFileReconstructionService.OutputFileName);
+              Check(reconstructed.ContentSha256 == expected && Hash(restored) == expected, "Reconstruction SHA-256 mismatch");
+              File.Copy(restored, Path.Combine(root, "restored.raw"));
+              string tampered = Path.Combine(root, "tampered.raw");
+              File.Copy(payloadPath, tampered);
+              using (var f = File.Open(tampered, FileMode.Open, FileAccess.ReadWrite))
+              {
+                  f.Position = 2 * 1024 * 1024;
+                  int value = f.ReadByte();
+                  Check(value >= 0, "Fault offset missing");
+                  f.Position--;
+                  f.WriteByte((byte)(value ^ 1));
+              }
+              using (var metadata = File.OpenRead(metadataPath))
+              using (var payload = File.OpenRead(tampered))
+              {
+                  rejected = await DiskImageFileReconstructionService.ReconstructAsync(metadata,
+                      new Dictionary<Guid, Stream> { [partId] = payload });
+                  Check(rejected.State == DiskImageFileReconstructionState.Corrupt, rejected.Reason);
+                  Check(rejected.Workspace is null || !File.Exists(Path.Combine(rejected.Workspace, DiskImageFileReconstructionService.OutputFileName)), "Corrupt payload produced output");
+              }
+              Check(Hash(sourcePath) == expected, "Source changed");
+              Console.WriteLine($"GPT fixture roundtrip verified: {capacity} bytes, SHA256={expected}; corrupt payload rejected");
+          }
+          finally
+          {
+              Cleanup(rejected?.Workspace);
+              Cleanup(reconstructed?.Workspace);
+              Cleanup(capture.Workspace);
+          }
+          EOF
+          dotnet run --project qa/GptImageProbe/GptImageProbe.csproj -c Release -p:TreatWarningsAsErrors=true -- "$FIXTURE_ROOT" | tee TestResults/core-roundtrip.txt
+      - name: Independently verify reconstructed partition and filesystem
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$FIXTURE_ROOT/restored.raw"
+          cmp "$FIXTURE_ROOT/source.raw" "$FIXTURE_ROOT/restored.raw"
+          sgdisk --verify "$FIXTURE_ROOT/restored.raw" | tee TestResults/restored-gpt.txt
+          dd if="$FIXTURE_ROOT/restored.raw" of="$FIXTURE_ROOT/restored.ntfs" bs=512 skip=2048 count=65536 status=none
+          cmp "$FIXTURE_ROOT/partition.ntfs" "$FIXTURE_ROOT/restored.ntfs"
+          ntfsfix -n "$FIXTURE_ROOT/restored.ntfs" | tee TestResults/restored-ntfs.txt
+          ntfscat "$FIXTURE_ROOT/restored.ntfs" /witness.txt > "$FIXTURE_ROOT/recovered-witness.txt"
+          ntfscat "$FIXTURE_ROOT/restored.ntfs" /payload.bin > "$FIXTURE_ROOT/recovered-payload.bin"
+          cmp "$FIXTURE_ROOT/files/witness.txt" "$FIXTURE_ROOT/recovered-witness.txt"
+          cmp "$FIXTURE_ROOT/files/payload.bin" "$FIXTURE_ROOT/recovered-payload.bin"
+          sha256sum -c TestResults/source-sha256.txt
+          sha256sum "$FIXTURE_ROOT/restored.raw" "$FIXTURE_ROOT/restored.ntfs" "$FIXTURE_ROOT/recovered-witness.txt" "$FIXTURE_ROOT/recovered-payload.bin" > TestResults/restored-sha256.txt
+          echo 'Regular-file GPT and ntfs filesystem verified independently; no block devices, mounts or boot.' | tee TestResults/summary.txt
+      - name: Preserve receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: gpt-ntfs-image-receipts
+          path: TestResults/
+          if-no-files-found: warn
