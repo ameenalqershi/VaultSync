@@ -47,7 +47,8 @@ jobs:
           /bin/busybox mount -t sysfs sysfs /sys
           /bin/busybox sha256sum -c /etc/fixture-sha256
           /bin/busybox uname -a
-          /bin/busybox grep -E '^/dev/vda1 / ext4 ro[, ]' /proc/mounts
+          device="$(/bin/busybox cat /sys/class/block/vda1/dev)"
+          /bin/busybox awk -v dev="$device" '$3 == dev && $5 == "/" && $6 ~ /^ro(,|$)/ && / - ext4 / { ok=1; print } END { exit !ok }' /proc/self/mountinfo
           echo VAULTSYNC_LINUX_ROOT_BOOT_OK
           /bin/busybox poweroff -f
           SH
@@ -66,7 +67,7 @@ jobs:
           serial --unit=0 --speed=115200
           terminal_output serial
           search --no-floppy --file --set=root /vmlinuz
-          linux /vmlinuz root=/dev/vda1 rootfstype=ext4 ro rootwait init=/sbin/fixture-init console=ttyS0,115200n8 panic=1
+          linux /vmlinuz root=/dev/vda1 rootfstype=ext4 rootflags=noload ro rootwait init=/sbin/fixture-init console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200 loglevel=7 panic=1
           initrd /initrd.img
           boot
           GRUB
@@ -74,7 +75,12 @@ jobs:
           mmd -i "$root/esp.fat" ::/EFI ::/EFI/BOOT
           mcopy -i "$root/esp.fat" "$root/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
           sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/$kernel" "$root/vmlinuz"
-          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "/boot/initrd.img-$kver" "$root/initrd.img"
+          cp -a /etc/initramfs-tools "$root/initramfs-config"
+          printf '\nvirtio_pci\nvirtio_blk\next4\n' >> "$root/initramfs-config/modules"
+          sudo mkinitramfs -d "$root/initramfs-config" -o "$root/generated-initrd" "$kver"
+          sudo install -m 0644 -o "$(id -u)" -g "$(id -g)" "$root/generated-initrd" "$root/initrd.img"
+          lsinitramfs "$root/initrd.img" > TestResults/initramfs-inventory.txt
+          sha256sum "$root/vmlinuz" "$root/initrd.img" > TestResults/kernel-sha256.txt
           mcopy -i "$root/esp.fat" "$root/vmlinuz" ::/vmlinuz
           mcopy -i "$root/esp.fat" "$root/initrd.img" ::/initrd.img
           dd if="$root/esp.fat" of="$root/source.raw" bs=512 seek=69632 conv=notrunc status=none
@@ -216,6 +222,7 @@ jobs:
             status=$?
             set -e
             test "$status" = 0 || test "$status" = 124
+            tail -n 160 "TestResults/$image-boot.log"
             grep -F 'VAULTSYNC_LINUX_ROOT_BOOT_OK' "TestResults/$image-boot.log"
             test "$(sha256sum "$FIXTURE_ROOT/$image.raw")" = "$before"
           done
