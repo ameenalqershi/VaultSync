@@ -1,0 +1,209 @@
+name: 1.9.0 installed native capture and independent export verification
+on:
+  push:
+    branches: ["qa/1.9.0-official-native-capture"]
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Prepare rootless packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          mkdir -p TestResults
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends podman uidmap slirp4netns fuse-overlayfs gdisk dosfstools mtools e2fsprogs uuid-runtime qemu-system-x86 ovmf tesseract-ocr python3-pil
+          test "$(id -u)" != 0
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          podman version | tee TestResults/podman-version.txt
+          df -h "$RUNNER_TEMP" | tee TestResults/storage.txt
+      - name: Build pinned Debian recovery root input
+        shell: bash
+        run: |
+          set -euo pipefail
+          podman build --pull=always --platform linux/amd64 --volume /etc/ssl/certs/ca-certificates.crt:/run/build-ca.pem:ro -f packaging/recovery/Debian.Containerfile -t localhost/vaultsync-recovery-qa:source .
+          image="$(podman image inspect --format '{{.Id}}' localhost/vaultsync-recovery-qa:source)"
+          image="${image#sha256:}"
+          [[ "$image" =~ ^[a-f0-9]{64}$ ]]
+          echo "RECOVERY_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "$image" > TestResults/container-id.txt
+          podman run --rm --pull never --network none "$image" cat /usr/share/vaultsync-recovery-packages.tsv > TestResults/debian-packages.tsv
+      - name: Publish exact source and stage repository-native capture installation
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/vs-media.XXXXXXXX")"
+          echo "MEDIA_ROOT=$root" >> "$GITHUB_ENV"
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -o "$root/ui" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.DiskWorker/VaultSync.DiskWorker.csproj -c Release -r linux-x64 --self-contained true -o "$root/worker" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj -c Release -r linux-x64 --self-contained true -o "$root/host" -warnaserror -p:UseSharedCompilation=false -m:1
+          dotnet publish src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj -c Release -r linux-x64 --self-contained true -o "$root/controller" -warnaserror -p:UseSharedCompilation=false -m:1
+          python3 scripts/stage_disk_worker.py --worker-dir "$root/worker" --app-dir "$root/ui" --source-commit "$(git rev-parse HEAD)"
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$root/ui/DiskWorker/VaultSync.DiskWorker.runtimeconfig.json" --runtimeconfig "$root/host/VaultSync.RecoveryHost.runtimeconfig.json" --runtimeconfig "$root/controller/VaultSync.RecoveryController.runtimeconfig.json"
+          mkdir "$root/inputs"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=3 "-DSOURCE_COMMIT=\"$(git rev-parse HEAD)\"" src/VaultSync.RecoveryHost/Native/controller-launch.c -Wl,-z,relro,-z,now -o "$root/inputs/recovery-controller-launch"
+          podman run --rm --pull never --network none "$RECOVERY_IMAGE" cat /usr/lib/systemd/systemd > "$root/inputs/systemd"
+          chmod 755 "$root/inputs/systemd"
+          python3 scripts/stage_recovery_host.py --host-dir "$root/host" --controller-dir "$root/controller" --reader-dir "$root/ui/DiskWorker" --launcher "$root/inputs/recovery-controller-launch" --systemd "$root/inputs/systemd" --output "$root/installation" --source-commit "$(git rev-parse HEAD)" --console-culture en --controller-mode capture
+          cp "$root/installation/recovery.installation.json" TestResults/
+      - name: Assemble repository-native Debian medium without attached block devices
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="$PWD"
+          scratch="$(uuidgen)"
+          export_uuid="$(uuidgen)"
+          printf '%s\n%s\n' "$scratch" "$export_uuid" > TestResults/storage-uuids.txt
+          (
+            cd "$MEDIA_ROOT"
+            bash "$repo/packaging/recovery/build-debian-media.sh" "$RECOVERY_IMAGE" "$scratch" "$export_uuid"
+          ) | tee TestResults/media-build.txt
+          test -f "$MEDIA_ROOT/recovery.raw" && test ! -L "$MEDIA_ROOT/recovery.raw"
+          sgdisk --verify "$MEDIA_ROOT/recovery.raw" | tee TestResults/gpt-verify.txt
+          sgdisk --print "$MEDIA_ROOT/recovery.raw" | tee TestResults/gpt-layout.txt
+          sha256sum "$MEDIA_ROOT/recovery.raw" > TestResults/media-sha256.txt
+          echo 'Repository-native capture medium assembled and GPT verified; no guest boot, real disk writes or restore qualification.' | tee TestResults/summary.txt
+      - name: Capture only the owned synthetic read-only source through normal guest console
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t uuids < TestResults/storage-uuids.txt
+          test "${#uuids[@]}" = 2
+          for i in 0 1; do
+            f="$MEDIA_ROOT/work-$i.ext4"
+            test ! -e "$f"
+            truncate -s 256M "$f"
+            test -f "$f" && test ! -L "$f"
+            mkfs.ext4 -q -F -U "${uuids[$i]}" "$f"
+          done
+          mkdir "$MEDIA_ROOT/fixture-files"
+          printf 'VaultSync owned capture fixture\n' > "$MEDIA_ROOT/fixture-files/witness.txt"
+          truncate -s 32M "$MEDIA_ROOT/fixture.ext4"
+          mkfs.ext4 -q -F -d "$MEDIA_ROOT/fixture-files" "$MEDIA_ROOT/fixture.ext4"
+          truncate -s 64M "$MEDIA_ROOT/source.raw"
+          sgdisk --clear --new=1:2048:67583 --typecode=1:8300 "$MEDIA_ROOT/source.raw"
+          dd if="$MEDIA_ROOT/fixture.ext4" of="$MEDIA_ROOT/source.raw" bs=512 seek=2048 conv=notrunc status=none
+          sgdisk --verify "$MEDIA_ROOT/source.raw" | tee TestResults/source-gpt.txt
+          chmod a-w "$MEDIA_ROOT/source.raw"
+          sha256sum "$MEDIA_ROOT/recovery.raw" "$MEDIA_ROOT/source.raw" > TestResults/read-only.sha256
+          cp /usr/share/OVMF/OVMF_VARS_4M.fd "$MEDIA_ROOT/boot-vars.fd"
+          qemu-system-x86_64 -machine q35,accel=tcg -m 2048 -smp 2 -nodefaults -no-reboot -display none -device VGA -monitor none -net none -serial file:TestResults/recovery-boot.log -qmp "unix:$MEDIA_ROOT/qmp.sock,server=on,wait=off" -drive "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd" -drive "if=pflash,format=raw,file=$MEDIA_ROOT/boot-vars.fd" -drive "if=virtio,format=raw,readonly=on,file=$MEDIA_ROOT/recovery.raw" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-0.ext4" -drive "if=virtio,format=raw,file=$MEDIA_ROOT/work-1.ext4" -drive "if=none,id=source,format=raw,readonly=on,file=$MEDIA_ROOT/source.raw" -device virtio-blk-pci,drive=source,serial=VSQASOURCE &
+          vm=$!
+          trap 'kill "$vm" 2>/dev/null || true; wait "$vm" 2>/dev/null || true' EXIT
+          python3 - <<'PY'
+          import json, os, pathlib, socket, time
+          root = pathlib.Path(os.environ["MEDIA_ROOT"])
+          log = pathlib.Path("TestResults/recovery-boot.log")
+          sock = socket.socket(socket.AF_UNIX)
+          sock.settimeout(15)
+          for _ in range(30):
+              try:
+                  sock.connect(str(root / "qmp.sock"))
+                  break
+              except OSError:
+                  time.sleep(1)
+          else:
+              raise RuntimeError("QMP unavailable")
+          stream = sock.makefile("rwb", buffering=0)
+          greeting = json.loads(stream.readline())
+          assert "QMP" in greeting
+          def command(name, args=None):
+              stream.write((json.dumps({"execute":name,"arguments":args or {}})+"\n").encode())
+              while True:
+                  response = json.loads(stream.readline())
+                  if "error" in response:
+                      raise RuntimeError(response)
+                  if "return" in response:
+                      return response["return"]
+          command("qmp_capabilities")
+          deadline = time.monotonic()+120
+          while time.monotonic()<deadline:
+              content = log.read_text(errors="replace") if log.exists() else ""
+              if "Started vaultsync-recovery.service" in content:
+                  break
+              time.sleep(1)
+          else:
+              raise RuntimeError("Capture service did not start")
+          time.sleep(18)
+          before = log.read_text(errors="replace")
+          assert "vaultsync-recovery.service: Main process exited" not in before, "Service exited before cancellation"
+          command("screendump", {"filename":str(pathlib.Path("TestResults/console-before.ppm").resolve())})
+          import re, subprocess
+          from PIL import Image
+          # Native VT intentionally has no machine-readable approval API.
+          # Read the single displayed challenge; fail closed on ambiguity.
+          frame = Image.open("TestResults/console-before.ppm").convert("L")
+          frame.resize((frame.width*3,frame.height*3)).save("TestResults/console-readable.png")
+          screen = subprocess.check_output(["tesseract","TestResults/console-readable.png","stdout","--psm","6"], text=True)
+          pathlib.Path("TestResults/console-observation.txt").write_text(screen)
+          normalized = " ".join(screen.split())
+          assert re.search(r"Source\s+vdd:\s+67,108,864\s+bytes", normalized), "Expected owned 64 MiB disk not displayed"
+          matches = set(re.findall(r"Type exactly\s+(vdd\s+[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s+and press Enter", normalized))
+          assert len(matches)==1, "No unique exact challenge for vdd; refusing input"
+          challenge = " ".join(matches.pop().split())
+          # Normal virtual keyboard only; never inject through guest TTY or bypass admission.
+          for char in challenge:
+              code = {" ":"spc","-":"minus"}.get(char,char)
+              command("send-key",{"keys":[{"type":"qcode","data":code}],"hold-time":35})
+              time.sleep(0.10)
+          command("send-key",{"keys":[{"type":"qcode","data":"ret"}]})
+          deadline = time.monotonic()+180
+          while time.monotonic()<deadline:
+              content = log.read_text(errors="replace")
+              if "vaultsync-recovery.service: Deactivated successfully" in content:
+                  break
+              if "vaultsync-recovery.service: Main process exited" in content:
+                  raise RuntimeError("Capture service returned failure")
+              time.sleep(1)
+          else:
+              raise RuntimeError("Capture completion was not observed")
+          command("screendump", {"filename":str(pathlib.Path("TestResults/console-after.ppm").resolve())})
+          command("system_powerdown")
+          print("Service completed successfully after normal guest keyboard confirmation.")
+          PY
+          for attempt in $(seq 1 60); do
+            kill -0 "$vm" 2>/dev/null || break
+            sleep 1
+          done
+          if kill -0 "$vm" 2>/dev/null; then echo 'Guest shutdown not observed'; exit 1; fi
+          wait "$vm"
+          trap - EXIT
+          sha256sum -c TestResults/read-only.sha256
+          for i in 0 1; do
+            e2fsck -fn "$MEDIA_ROOT/work-$i.ext4"
+            debugfs -R 'ls -l /' "$MEDIA_ROOT/work-$i.ext4" | tee "TestResults/work-$i-inventory.txt"
+          done
+          # Read independently from offline filesystems without mounting them.
+          debugfs -R 'ls -p /captures' "$MEDIA_ROOT/work-0.ext4" > TestResults/private-images.txt
+          debugfs -R 'ls -p /' "$MEDIA_ROOT/work-1.ext4" > TestResults/export-images.txt
+          private="$(awk -F/ 'length($6)==32 && $6 ~ /^[0-9a-f]+$/ {print $6}' TestResults/private-images.txt)"
+          shared="$(awk -F/ 'length($6)==32 && $6 ~ /^[0-9a-f]+$/ {print $6}' TestResults/export-images.txt)"
+          [[ "$private" =~ ^[0-9a-f]{32}$ ]] && test "$shared" = "$private"
+          for pair in "0:/captures/$private:private" "1:/$shared:export"; do
+            IFS=: read -r index folder name <<< "$pair"
+            debugfs -R "dump $folder/image.metadata $MEDIA_ROOT/$name.metadata" "$MEDIA_ROOT/work-$index.ext4"
+            debugfs -R "dump $folder/payload.raw $MEDIA_ROOT/$name.raw" "$MEDIA_ROOT/work-$index.ext4"
+            test -s "$MEDIA_ROOT/$name.metadata"
+            cmp "$MEDIA_ROOT/source.raw" "$MEDIA_ROOT/$name.raw"
+          done
+          cmp "$MEDIA_ROOT/private.metadata" "$MEDIA_ROOT/export.metadata"
+          sha256sum "$MEDIA_ROOT/source.raw" "$MEDIA_ROOT/private.raw" "$MEDIA_ROOT/export.raw" "$MEDIA_ROOT/private.metadata" "$MEDIA_ROOT/export.metadata" | tee TestResults/capture-export-sha256.txt
+          echo 'Native capture and exported payload independently matched the exact owned synthetic source; private and exported metadata matched.' | tee TestResults/console-summary.txt
+      - name: Preserve only build receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: official-native-capture-receipts
+          path: TestResults/
+          if-no-files-found: warn
