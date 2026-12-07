@@ -116,10 +116,10 @@ public sealed class PublishedBetaRecoveryQualificationTests
 
     private static void AssertPublishedBinary(string path, string variable)
     {
-        string? expected = Environment.GetEnvironmentVariable(variable);
+        string expected = Environment.GetEnvironmentVariable(variable);
         Assert.False(string.IsNullOrWhiteSpace(expected));
         using var stream = File.OpenRead(path);
-        Assert.Equal(expected!.ToUpperInvariant(), Convert.ToHexString(SHA256.HashData(stream)));
+        Assert.Equal(expected.ToUpperInvariant(), Convert.ToHexString(SHA256.HashData(stream)));
         Console.WriteLine($"Verified loaded published binary: {Path.GetFileName(path)} {expected}");
     }
 
