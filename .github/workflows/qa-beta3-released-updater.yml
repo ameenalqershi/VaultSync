@@ -1,0 +1,77 @@
+name: Beta 2 to published Beta 3 official updater qualification
+on:
+  push:
+    branches: ["qa/beta3-released-updater-qualification"]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 7e2ff857cdd0724e48bb45a867254c1ad63e60b2
+          persist-credentials: false
+      - name: Prepare the native desktop environment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth libice6 libsm6 libfontconfig1 libxrender1
+      - name: Download only the matching official target assets and verify pinned hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 7e2ff857cdd0724e48bb45a867254c1ad63e60b2
+          mkdir -p TestResults "$RUNNER_TEMP/beta3-target"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, platform, urllib.request
+          inventory=json.loads('''{"VaultSync-1.9.0-beta.3-linux-arm64.deb":{"size":38287622,"sha256":"5fc7e0cfea451c71960538a9f0bce2792e897e0ba810076663b0927f137c6602"},"VaultSync-1.9.0-beta.3-linux-x64.deb":{"size":70458986,"sha256":"4a8efff8bdf13650b9f085ee5bc25b3f3d1dfdf0d480b843a6b3b49ff46a4529"},"VaultSync-1.9.0-beta.3-macos-apple-silicon.dmg":{"size":54160567,"sha256":"e173edd32968e18d283d554b8d08908a239185d1c088931d1d2be329713e0c08"},"VaultSync-1.9.0-beta.3-macos-intel.dmg":{"size":56642175,"sha256":"e4149a4afa8bb7bf77bde7497532772dde4653250228b96f83b4778814d7077b"},"vaultsync-patch-linux-arm64.json":{"size":54194,"sha256":"b465676f285c0ef1c5020c603c141038d4cd3a53c5559a6c8ae85d1b616c3840"},"vaultsync-patch-linux-arm64.zip":{"size":49143807,"sha256":"49326120bbd5476c71786c79852ef22fa42ebe9caab2697deb1630a03330281f"},"vaultsync-patch-linux-x64.json":{"size":94648,"sha256":"2e44c129a9f949e25ab71c244d27e2164e02064b841f24d137b7ab6a3834991f"},"vaultsync-patch-linux-x64.zip":{"size":89185705,"sha256":"bc656a7f36ef95f9207a0f2999ec235a93882c5fb1d3b6c357c6253a6587fff4"},"vaultsync-patch-macos-apple-silicon.json":{"size":60356,"sha256":"c53a140e18e368e90adac11ee3443e186786166c59112d271e25b0bbd48072d9"},"vaultsync-patch-macos-apple-silicon.zip":{"size":47556613,"sha256":"6f7c8a6761ef4f5c67d9c17a972987fa2dafa277b3b9f1607f1970ea47b63483"},"vaultsync-patch-macos-intel.json":{"size":60353,"sha256":"aca3721ae1f153884b355b8923c8bad3d01f6d2981649437f7ce0bc7fd13c8eb"},"vaultsync-patch-macos-intel.zip":{"size":50513139,"sha256":"684b6c328fe882f788770577e3aadcc48b5a1ff69bd9d9a28edb9a5a9adbe086"},"vaultsync-patch-windows.json":{"size":57212,"sha256":"4eb5ea30ab0930ead0be434c5cfdad9368117a905f095d49b1594be408aa9e95"},"vaultsync-patch-windows.zip":{"size":92178883,"sha256":"9f1894237f6a5a28ef13ef81496f2775a768dc084cb53a155ff80d2e8ad7c427"},"VaultSync-Setup-1.9.0-beta.3.exe":{"size":64334398,"sha256":"3f24e397ad956ede832c405d8bb8cff0f1d73b91b60b2b9faab74604cd14ef2b"}}''')
+          system=platform.system()
+          suffix={"Windows":"windows","Linux":"linux-arm64" if platform.machine() in ("aarch64","arm64") else "linux-x64","Darwin":"macos-apple-silicon" if platform.machine()=="arm64" else "macos-intel"}[system]
+          names=[f"vaultsync-patch-{suffix}.json",f"vaultsync-patch-{suffix}.zip"]
+          names.append({"Windows":"VaultSync-Setup-1.9.0-beta.3.exe","Linux":f"VaultSync-1.9.0-beta.3-{suffix}.deb","Darwin":f"VaultSync-1.9.0-beta.3-{suffix}.dmg"}[system])
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"beta3-target"
+          for name in names:
+              expected=inventory[name]
+              target=root/name
+              request=urllib.request.Request("https://github.com/ATAC-Helicopter/VaultSync/releases/download/v1.9.0-beta.3/"+name,headers={"User-Agent":"VaultSync-QA"})
+              with urllib.request.urlopen(request,timeout=120) as source,target.open("wb") as dest:
+                  while block:=source.read(1024*1024):
+                      dest.write(block)
+              with target.open("rb") as f:
+                  actual=hashlib.file_digest(f,"sha256").hexdigest()
+              assert actual==expected["sha256"] and target.stat().st_size==expected["size"],name
+              print(name,actual)
+          pathlib.Path("TestResults/target-asset-receipts.json").write_text(json.dumps({n:inventory[n] for n in names},indent=2))
+          PY
+      - name: Exercise the repository's official released-updater test unchanged
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/qualify_updater.py --previous 1.9.0-beta.2 --target 1.9.0-beta.3 --assets "$env:RUNNER_TEMP/beta3-target" --evidence TestResults/patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise published DMG replacement on native architecture
+        if: runner.os == 'macOS'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/qualify_updater.py --previous 1.9.0-beta.2 --target 1.9.0-beta.3 --assets "$env:RUNNER_TEMP/beta3-target" --evidence TestResults/dmg --macos-dmg-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: beta3-released-upgrade-${{ matrix.os }}
+          path: TestResults/
+          if-no-files-found: warn
