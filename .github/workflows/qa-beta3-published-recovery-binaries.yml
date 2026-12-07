@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 1bdfd171c9cac228ab123c9e2392d09a9ffe291d
+          ref: 44e668d722f5d0d479724062374bed3f28e7b410
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
@@ -28,7 +28,7 @@ jobs:
       - name: Build only the test harness from the Beta 3 source and additional tests
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -ne '1bdfd171c9cac228ab123c9e2392d09a9ffe291d') { throw 'Wrong source revision' }
+          if ((git rev-parse HEAD) -ne '44e668d722f5d0d479724062374bed3f28e7b410') { throw 'Wrong source revision' }
           New-Item -ItemType Directory -Force TestResults | Out-Null
           dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -44,7 +44,9 @@ jobs:
           curl --fail --location --retry 3 "$RELEASE_URL/VaultSync-1.9.0-beta.3-linux-x64.tar.gz" -o "$asset"
           echo "be1d64aed24eb211efcf8ae15e5963a5b73225c3ebc8ab84cb60e0f12836e7aa  $asset" | sha256sum -c
           tar -xf "$asset" -C "$RUNNER_TEMP/beta-extracted"
-          mapfile -t files < <(find "$RUNNER_TEMP/beta-extracted" -type f -name VaultSync.Core.dll)
+          mapfile -t files < <(find "$RUNNER_TEMP/beta-extracted" -type f -name VaultSync.Core.dll | sort)
+          printf "%s\n" "${files[@]}" | tee TestResults/core-candidates.txt
+          mapfile -t files < <(for f in "${files[@]}"; do d="$(dirname "$f")"; if [[ -f "$d/VaultSync.UI.dll" && -f "$d/VaultSync.UI.runtimeconfig.json" ]]; then printf "%s\n" "$f"; fi; done)
           test "${#files[@]}" = 1
           echo "VS_PUBLISHED_DIR=$(dirname "${files[0]}")" >> "$GITHUB_ENV"
       - name: Download and install exact published Windows package
@@ -77,6 +79,13 @@ jobs:
           ditto "$RUNNER_TEMP/vs-mount/VaultSync.app" "$RUNNER_TEMP/VaultSync.app"
           codesign --verify --deep --strict "$RUNNER_TEMP/VaultSync.app"
           echo "VS_PUBLISHED_DIR=$RUNNER_TEMP/VaultSync.app/Contents/MacOS" >> "$GITHUB_ENV"
+      - name: Run rebuilt exact Beta 3 source control with identical test harness
+        run: |
+          $env:VS_SOURCE_CONTROL = '1'
+          $env:VS_RECOVERY_EVIDENCE = "$PWD/TestResults/source-control"
+          dotnet vstest 'tests/VaultSync.Core.Tests/bin/Release/net10.0/VaultSync.Core.Tests.dll' '--TestCaseFilter:FullyQualifiedName~PublishedBetaRecoveryQualificationTests' '--logger:trx;LogFileName=source-control.trx' "--ResultsDirectory:$PWD/TestResults"
+          "source-control exit=$LASTEXITCODE" | Set-Content TestResults/source-control-exit.txt
+          exit 0
       - name: Replace only the two tested assemblies with published files and assert actual loaded SHA256
         run: |
           $ErrorActionPreference = 'Stop'
@@ -93,6 +102,7 @@ jobs:
             if ($name -eq 'VaultSync.Core.dll') { $env:VS_PUBLISHED_CORE_SHA256=$hash } else { $env:VS_PUBLISHED_UI_SHA256=$hash }
           }
           $receipts | ConvertTo-Json | Set-Content TestResults/published-binary-hashes.json
+          $env:VS_RECOVERY_EVIDENCE = "$PWD/TestResults/published"
           dotnet vstest "$test/VaultSync.Core.Tests.dll" '--TestCaseFilter:FullyQualifiedName~PublishedBetaRecoveryQualificationTests' '--logger:trx;LogFileName=published-recovery.trx' "--ResultsDirectory:$PWD/TestResults"
           $testExit = $LASTEXITCODE
           foreach ($item in $receipts) {
