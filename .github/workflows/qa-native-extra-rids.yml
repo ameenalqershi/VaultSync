@@ -1,0 +1,164 @@
+name: 1.9.0 native execution on remaining architectures
+on:
+  push:
+    branches: ["qa/1.9.0-dependabot-native-extra-rids"]
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, macos-15-intel]
+        source:
+          - { name: baseline, sha: b5e9fe5b3e2389f026c064527e619afb6ef28258 }
+          - { name: candidate, sha: ed9d89b0289681e004bf981a828ad66431009e6f }
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.source.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Verify revision and construct isolated native probe
+        run: |
+          if ((git rev-parse HEAD) -ne '${{ matrix.source.sha }}') { throw 'Wrong revision' }
+          New-Item -ItemType Directory -Force qa/NativeRenderProbe,TestResults | Out-Null
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <Nullable>enable</Nullable>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="SkiaSharp" />
+              <PackageReference Include="SkiaSharp.HarfBuzz" />
+              <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
+              <PackageReference Include="SkiaSharp.NativeAssets.macOS" />
+              <PackageReference Include="SkiaSharp.NativeAssets.Win32" />
+              <PackageReference Include="SkiaSharp.NativeAssets.WebAssembly" />
+              <PackageReference Include="HarfBuzzSharp" />
+              <PackageReference Include="HarfBuzzSharp.NativeAssets.Linux" />
+              <PackageReference Include="HarfBuzzSharp.NativeAssets.macOS" />
+              <PackageReference Include="HarfBuzzSharp.NativeAssets.Win32" />
+              <PackageReference Include="HarfBuzzSharp.NativeAssets.WebAssembly" />
+              <PackageReference Include="System.Security.Cryptography.ProtectedData" />
+              <PackageReference Include="System.Drawing.Common" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content qa/NativeRenderProbe/NativeRenderProbe.csproj
+          @'
+          using System.Diagnostics;
+          using System.Runtime.InteropServices;
+          using System.Security.Cryptography;
+          using System.Text.Json;
+          using SkiaSharp;
+          using SkiaSharp.HarfBuzz;
+
+          static void Check(bool ok, string message)
+          {
+              if (!ok) throw new InvalidOperationException(message);
+          }
+          string root = args[0];
+          string output = args[1];
+          string arabic = "السلام عليكم";
+          string latin = "VaultSync Backup 123";
+          string fonts = Path.Combine(root, "src", "VaultSync.UI", "Assets", "Fonts");
+          using var arabicFace = SKTypeface.FromFile(Path.Combine(fonts, "NotoSansArabic-Regular.ttf"));
+          using var latinFace = SKTypeface.FromFile(Path.Combine(fonts, "NotoSans[wdth,wght].ttf"));
+          Check(arabicFace is not null && latinFace is not null, "Bundled fonts unavailable");
+          using var arabicFont = new SKFont(arabicFace!, 38);
+          using var latinFont = new SKFont(latinFace!, 32);
+          using var arabicShaper = new SKShaper(arabicFace!);
+          using var latinShaper = new SKShaper(latinFace!);
+          using var paint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+          var a = arabicShaper.Shape(arabic, arabicFont);
+          var l = latinShaper.Shape(latin, latinFont);
+          foreach (var shaped in new[] { a, l })
+          {
+              Check(shaped.Codepoints.Length > 0 && shaped.Codepoints.All(x => x != 0), "Missing glyphs");
+              Check(shaped.Points.Length == shaped.Codepoints.Length, "Glyph position mismatch");
+              Check(float.IsFinite(shaped.Width) && shaped.Width > 0 && shaped.Width < 600, "Invalid shaped width");
+              Check(shaped.Points.All(p => float.IsFinite(p.X) && float.IsFinite(p.Y)), "Nonfinite glyph placement");
+          }
+          Check(a.Clusters.First() > a.Clusters.Last(), "Arabic direction not RTL");
+          Check(l.Clusters.First() < l.Clusters.Last(), "Latin direction not LTR");
+          long startMemory = Process.GetCurrentProcess().WorkingSet64;
+          var stopwatch = Stopwatch.StartNew();
+          for (int i = 0; i < 120; i++)
+          {
+              using var bitmap = new SKBitmap(640, 220);
+              using var canvas = new SKCanvas(bitmap);
+              canvas.Clear(SKColors.White);
+              canvas.DrawShapedText(arabicShaper, arabic, 20, 70, SKTextAlign.Left, arabicFont, paint);
+              canvas.DrawShapedText(latinShaper, latin, 20, 145, SKTextAlign.Left, latinFont, paint);
+              using var blue = new SKPaint { Color = SKColors.Blue };
+              canvas.DrawRect(20, 175, 220, 20, blue);
+              canvas.Flush();
+              Check(bitmap.GetPixel(30, 185) == SKColors.Blue, "Native geometry drawing failed");
+              int CountInk(int top, int bottom)
+              {
+                  int count = 0;
+                  for (int y = top; y < bottom; y++)
+                      for (int x = 0; x < 640; x++)
+                          if (bitmap.GetPixel(x, y) != SKColors.White) count++;
+                  return count;
+              }
+              Check(CountInk(15, 95) > 100, "Arabic render blank");
+              Check(CountInk(100, 165) > 100, "Latin render blank");
+              if (i == 0 || i == 119)
+              {
+                  using var image = SKImage.FromBitmap(bitmap);
+                  using var encoded = image.Encode(SKEncodedImageFormat.Png, 100);
+                  Check(encoded is not null && encoded.Size > 1000, "PNG encoding failed");
+                  using var stream = File.Create(Path.Combine(output, $"native-render-{i}.png"));
+                  encoded!.SaveTo(stream);
+              }
+          }
+          stopwatch.Stop();
+          bool windowsChecks = false;
+          if (OperatingSystem.IsWindowsVersionAtLeast(6, 1))
+          {
+              byte[] plain = RandomNumberGenerator.GetBytes(64);
+              byte[] cipher = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
+              Check(!cipher.SequenceEqual(plain), "DPAPI plaintext returned");
+              Check(ProtectedData.Unprotect(cipher, null, DataProtectionScope.CurrentUser).SequenceEqual(plain), "DPAPI roundtrip failed");
+              using var drawing = new System.Drawing.Bitmap(32, 32);
+              drawing.SetPixel(12, 12, System.Drawing.Color.Red);
+              Check(drawing.GetPixel(12, 12).ToArgb() == System.Drawing.Color.Red.ToArgb(), "Drawing.Common roundtrip failed");
+              windowsChecks = true;
+          }
+          var summary = new { Architecture = RuntimeInformation.ProcessArchitecture.ToString(), ArabicGlyphs = a.Codepoints.Length,
+              ArabicWidth = a.Width, LatinGlyphs = l.Codepoints.Length, LatinWidth = l.Width, Frames = 120,
+              ElapsedMs = stopwatch.Elapsed.TotalMilliseconds, WorkingSetBefore = startMemory,
+              WorkingSetAfter = Process.GetCurrentProcess().WorkingSet64, WindowsPlatformChecks = windowsChecks };
+          string json = JsonSerializer.Serialize(summary);
+          Console.WriteLine(json);
+          File.WriteAllText(Path.Combine(output, "native-summary.json"), json);
+          '@ | Set-Content qa/NativeRenderProbe/Program.cs
+      - name: Execute native shaping and drawing probe
+        run: |
+          dotnet run --project qa/NativeRenderProbe/NativeRenderProbe.csproj -c Release -p:TreatWarningsAsErrors=true -- "$PWD" "$PWD/TestResults"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = Get-Content TestResults/native-summary.json -Raw | ConvertFrom-Json
+          $expected = if ('${{ matrix.os }}' -eq 'ubuntu-24.04-arm') { 'Arm64' } else { 'X64' }
+          if ($result.Architecture -ne $expected) { throw "Expected $expected, observed $($result.Architecture)" }
+      - name: Existing application chart and responsive layout tests
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release -m:1 -p:UseSharedCompilation=false -p:TreatWarningsAsErrors=true --filter "FullyQualifiedName~StorageChartTests|FullyQualifiedName~DashboardResponsiveLayoutTests|FullyQualifiedName~RecoveryLocalizationTests" --logger "trx;LogFileName=ui-focused.trx" --results-directory TestResults
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: render-${{ matrix.source.name }}-${{ matrix.os }}
+          path: TestResults/
+          if-no-files-found: warn
