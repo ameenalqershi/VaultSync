@@ -1,0 +1,61 @@
+name: Merged 1.9.0 native storage and admission qualification
+on:
+  push:
+    branches: ["qa/1.9.0-merged-native-storage-admission"]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scope: [storage, admission]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 849999ee093498544b9aa53413a82129aa814b4a
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build exact merged source and install repository-pinned coverage tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 849999ee093498544b9aa53413a82129aa814b4a
+          mkdir -p TestResults
+          dotnet tool install --global dotnet-coverage --version 18.9.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Run native storage qualification in repository-owned private namespace
+        if: matrix.scope == 'storage'
+        run: bash scripts/test_recovery_storage_native.sh "$RUNNER_TEMP/recovery-storage"
+      - name: Run native negative admission in repository-owned private namespace
+        if: matrix.scope == 'admission'
+        run: bash scripts/test_recovery_admission_native.sh "$RUNNER_TEMP/recovery-admission"
+      - name: Preserve native evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-${{ matrix.scope }}-receipts
+          path: ${{ runner.temp }}/recovery-${{ matrix.scope }}/
+          if-no-files-found: warn
+  contributors:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read upstream public contributor API and default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=ATAC-Helicopter/VaultSync
+          default="$(gh api "repos/$repo" --jq .default_branch)"
+          echo "Default branch: $default"
+          gh api --paginate "repos/$repo/contributors?per_page=100" --jq '.[] | {login,contributions}' | jq -s '{total:length, matching:map(select(.login=="ameenalqershi"))}'
+          gh api "repos/$repo/commits/ed9d89b0289681e004bf981a828ad66431009e6f" --jq '{sha,author:.author.login}'
+          gh api "repos/$repo/commits?sha=$default&author=ameenalqershi&per_page=100" --jq 'length'
