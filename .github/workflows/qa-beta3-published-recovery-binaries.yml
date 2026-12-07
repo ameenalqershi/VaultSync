@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 2906df71d0cb318f91743eb8acd19ea80800eb15
+          ref: 1bdfd171c9cac228ab123c9e2392d09a9ffe291d
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
@@ -28,7 +28,7 @@ jobs:
       - name: Build only the test harness from the Beta 3 source and additional tests
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -ne '2906df71d0cb318f91743eb8acd19ea80800eb15') { throw 'Wrong source revision' }
+          if ((git rev-parse HEAD) -ne '1bdfd171c9cac228ab123c9e2392d09a9ffe291d') { throw 'Wrong source revision' }
           New-Item -ItemType Directory -Force TestResults | Out-Null
           dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
