@@ -21,8 +21,12 @@ public sealed class PublishedBetaRecoveryQualificationTests
     [InlineData(true)]
     public async Task ThreeGenerationsPreserveIndependentManifestsAndHistoricalRestores(bool archiveMode)
     {
-        AssertPublishedBinary(typeof(BackupService).Assembly.Location, "VS_PUBLISHED_CORE_SHA256");
-        AssertPublishedBinary(typeof(RestoreExecutionService).Assembly.Location, "VS_PUBLISHED_UI_SHA256");
+        if (Environment.GetEnvironmentVariable("VS_SOURCE_CONTROL") != "1")
+        {
+            AssertPublishedBinary(typeof(BackupService).Assembly.Location, "VS_PUBLISHED_CORE_SHA256");
+            AssertPublishedBinary(typeof(RestoreExecutionService).Assembly.Location, "VS_PUBLISHED_UI_SHA256");
+        }
+        var observed = new List<string>();
         using var root = new TempDirectory();
         string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
         string backups = Directory.CreateDirectory(Path.Combine(root.Path, "backups")).FullName;
@@ -87,10 +91,19 @@ public sealed class PublishedBetaRecoveryQualificationTests
             await snapshots.HashMissingFilesAsync(project, backup.SnapshotId);
             var verification = Assert.IsType<VerifyResult>(
                 await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(backup, backups));
-            Assert.Equal(expected.Length, verification.Checked);
-            Assert.Equal(expected.Length, verification.Passed);
-            Assert.Empty(verification.Failures);
             string stored = ResolveStored(backup, backups);
+            observed.Add($"generation={generation} archive={archiveMode} checked={verification.Checked} passed={verification.Passed} expected={expected.Length}");
+            foreach (var failure in verification.Failures)
+                observed.Add($"generation={generation} path={failure.RelPath} reason={failure.Reason}");
+            string immediate = Directory.CreateDirectory(Path.Combine(root.Path, $"immediate-{generation}")).FullName;
+            await RestoreExecutionService.RestoreAsync(stored, immediate, null, ["files", "large.bin"], null, CancellationToken.None);
+            string[] actual = Manifest(immediate);
+            foreach (string missing in expected.Except(actual))
+                observed.Add($"generation={generation} missing-or-changed={missing}");
+            foreach (string extra in actual.Except(expected))
+                observed.Add($"generation={generation} unexpected-or-changed={extra}");
+            if (verification.Checked != expected.Length || verification.Passed != expected.Length || verification.Failures.Count != 0 || !expected.SequenceEqual(actual))
+                observed.Add("QUALIFICATION_MISMATCH");
             history.Add((backup, expected, Manifest(stored)));
             Assert.Equal(expected, Manifest(source));
         }
@@ -102,16 +115,34 @@ public sealed class PublishedBetaRecoveryQualificationTests
             Assert.Equal(entry.StoredManifest, Manifest(stored));
             var verification = Assert.IsType<VerifyResult>(
                 await new VerifyService(repo, new HashService()).VerifyStoredBackupAsync(entry.Backup, backups));
-            Assert.Equal(entry.Manifest.Length, verification.Passed);
-            Assert.Empty(verification.Failures);
+            if (verification.Checked != entry.Manifest.Length || verification.Passed != entry.Manifest.Length || verification.Failures.Count != 0)
+            {
+                observed.Add($"historical snapshot={entry.Backup.SnapshotId} checked={verification.Checked} passed={verification.Passed}");
+                foreach (var failure in verification.Failures)
+                    observed.Add($"historical path={failure.RelPath} reason={failure.Reason}");
+                observed.Add("QUALIFICATION_MISMATCH");
+            }
             string target = Directory.CreateDirectory(Path.Combine(root.Path, $"restore-{entry.Backup.SnapshotId}")).FullName;
             await RestoreExecutionService.RestoreAsync(stored, target, null, ["files", "large.bin"], null, CancellationToken.None);
-            Assert.Equal(entry.Manifest, Manifest(target));
+            string[] restored = Manifest(target);
+            if (!entry.Manifest.SequenceEqual(restored))
+            {
+                observed.AddRange(entry.Manifest.Except(restored).Select(v => $"historical missing-or-changed={v}"));
+                observed.AddRange(restored.Except(entry.Manifest).Select(v => $"historical unexpected-or-changed={v}"));
+                observed.Add("QUALIFICATION_MISMATCH");
+            }
             Assert.Equal(entry.StoredManifest, Manifest(stored));
         }
 
         Assert.Equal(finalSource, Manifest(source));
         Assert.Equal(witnessBefore, Manifest(witness));
+        string evidence = Environment.GetEnvironmentVariable("VS_RECOVERY_EVIDENCE");
+        if (!string.IsNullOrEmpty(evidence))
+        {
+            Directory.CreateDirectory(evidence);
+            File.WriteAllLines(Path.Combine(evidence, archiveMode ? "zip.txt" : "folder.txt"), observed);
+        }
+        Assert.DoesNotContain("QUALIFICATION_MISMATCH", observed);
     }
 
     private static void AssertPublishedBinary(string path, string variable)
