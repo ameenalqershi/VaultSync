@@ -1,0 +1,102 @@
+name: 1.9.0 CodeQL independent comparison
+on:
+  push:
+    branches: ["qa/1.9.0-dependabot-codeql-comparison"]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, csharp, python]
+        source:
+          - { name: baseline, sha: b5e9fe5b3e2389f026c064527e619afb6ef28258 }
+          - { name: candidate, sha: ed9d89b0289681e004bf981a828ad66431009e6f }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.source.sha }}
+          persist-credentials: false
+      - name: Verify exact revision
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.source.sha }}"
+      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934
+        with:
+          upload: never
+          upload-database: false
+          output: codeql-results
+      - name: Preserve results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sarif-${{ matrix.source.name }}-${{ matrix.language }}
+          path: codeql-results/*.sarif
+          if-no-files-found: error
+  compare:
+    needs: scan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: sarif-*
+          path: evidence
+      - name: Compare normalized findings
+        run: |
+          python3 - <<'PY'
+          import collections, json, pathlib
+          root = pathlib.Path("evidence")
+          def read(source, language):
+              files = sorted((root / f"sarif-{source}-{language}").glob("*.sarif"))
+              assert files, (source, language)
+              results = collections.Counter()
+              for file in files:
+                  doc = json.loads(file.read_text())
+                  assert doc.get("version") == "2.1.0"
+                  assert doc.get("runs")
+                  for run in doc["runs"]:
+                      for invocation in run.get("invocations", []):
+                          assert invocation.get("executionSuccessful", True), (source, language)
+                      for finding in run.get("results", []):
+                          locs = finding.get("locations", [])
+                          loc = locs[0].get("physicalLocation", {}) if locs else {}
+                          uri = loc.get("artifactLocation", {}).get("uri", "")
+                          fingerprints = finding.get("partialFingerprints", {})
+                          fingerprint = fingerprints.get("primaryLocationLineHash", "")
+                          rule = finding.get("ruleId", "")
+                          assert rule, "Missing rule ID"
+                          # Compare by rule, relative path and message; fingerprint changes
+                          # alone are not evidence of a new vulnerability.
+                          msg = finding.get("message", {}).get("text", "")
+                          results[(rule, uri, msg)] += 1
+              return results
+          report = {}
+          for language in ("actions", "csharp", "python"):
+              base = read("baseline", language)
+              candidate = read("candidate", language)
+              added = candidate - base
+              removed = base - candidate
+              report[language] = {
+                  "baselineCount": sum(base.values()),
+                  "candidateCount": sum(candidate.values()),
+                  "newCount": sum(added.values()),
+                  "removedCount": sum(removed.values()),
+                  "newRules": dict(collections.Counter({rule: sum(n for (r, _, _), n in added.items() if r == rule) for rule, _, _ in added})),
+                  "existingRuleCounts": dict(collections.Counter({rule: sum(n for (r, _, _), n in candidate.items() if r == rule) for rule, _, _ in candidate})),
+              }
+          print(json.dumps(report, indent=2))
+          pathlib.Path("comparison.json").write_text(json.dumps(report, indent=2))
+          if any(item["newCount"] for item in report.values()):
+              raise SystemExit("New findings require review")
+          PY
+      - name: Save comparison
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: codeql-comparison-summary
+          path: comparison.json
+          if-no-files-found: error
