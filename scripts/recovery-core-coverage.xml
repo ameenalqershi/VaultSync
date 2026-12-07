@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The native evidence gates measure production Core source ranges.
+     Keep the separate full-suite Sonar collection and its thresholds unchanged. -->
+<Configuration>
+  <CodeCoverage>
+    <ModulePaths>
+      <Include>
+        <ModulePath>.*VaultSync[.]Core[.]dll$</ModulePath>
+      </Include>
+    </ModulePaths>
+    <IncludeTestAssembly>False</IncludeTestAssembly>
+  </CodeCoverage>
+</Configuration>
