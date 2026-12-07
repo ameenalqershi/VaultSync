@@ -43,8 +43,10 @@ jobs:
           cat > "$root/files/sbin/fixture-init" <<'SH'
           #!/bin/sh
           set -eu
-          /bin/busybox mount -t proc proc /proc
-          /bin/busybox mount -t sysfs sysfs /sys
+          # initramfs already transfers these mounts to the real root.
+          test -r /proc/self/mountinfo || /bin/busybox mount -t proc proc /proc
+          test -r /sys/class/block/vda1/dev || /bin/busybox mount -t sysfs sysfs /sys
+          test -r /sys/class/block/vda1/dev
           /bin/busybox sha256sum -c /etc/fixture-sha256
           /bin/busybox uname -a
           device="$(/bin/busybox cat /sys/class/block/vda1/dev)"
@@ -78,7 +80,7 @@ jobs:
           search --no-floppy --fs-uuid --set=root FIXTURE_UUID
           echo VaultSync fixture GRUB root=$root
           ls ($root)/boot/
-          linux /boot/vmlinuz root=UUID=FIXTURE_UUID rootfstype=ext4 rootflags=noload ro rootwait init=/sbin/fixture-init console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200 loglevel=7 panic=1
+          linux /boot/vmlinuz root=UUID=FIXTURE_UUID rootfstype=ext4 rootflags=noload ro fsck.mode=skip rootwait init=/sbin/fixture-init console=ttyS0,115200n8 earlycon=uart,io,0x3f8,115200 loglevel=7 panic=1
           initrd /boot/initrd.img
           boot
           GRUB
@@ -227,6 +229,7 @@ jobs:
             test "$status" = 0 || test "$status" = 124
             tail -n 160 "TestResults/$image-boot.log"
             grep -F 'VAULTSYNC_LINUX_ROOT_BOOT_OK' "TestResults/$image-boot.log"
+            if grep -F "Kernel panic" "TestResults/$image-boot.log"; then exit 1; fi
             test "$(sha256sum "$FIXTURE_ROOT/$image.raw")" = "$before"
           done
           echo 'Both Linux kernels mounted the restored ext4 root read-only and executed the fixture init with independent file hash verification. Minimal Linux userspace only, not full distro/recovery media qualification.' | tee TestResults/boot-summary.txt
