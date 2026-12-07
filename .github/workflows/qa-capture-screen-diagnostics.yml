@@ -1,0 +1,29 @@
+name: Inspect capture fixture screen evidence
+on:
+  push:
+    branches: ["qa/1.9.0-capture-screen-diagnostics"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Inspect saved observation without guest input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/capture"
+          gh run download 47893562894 --repo "$GITHUB_REPOSITORY" --name official-native-capture-receipts --dir "$RUNNER_TEMP/capture"
+          python3 - <<'PY'
+          import pathlib, os, re
+          root=pathlib.Path(os.environ["RUNNER_TEMP"])/"capture"
+          p=root/"console-observation.txt"
+          assert p.is_file() and p.stat().st_size<32768
+          value=p.read_text()
+          print("Saved screen observation (fixture identifiers redacted):")
+          print(re.sub(r"[0-9a-fA-F]{8}-[^\s]{4,5}-[^\s]{4,5}-[^\s]{4,5}-[^\s]{12,16}", "[fixture-id]", value))
+          PY
