@@ -1,0 +1,137 @@
+name: 1.9.0 Windows installer and macOS bundle qualification
+on:
+  push:
+    branches: ["qa/1.9.0-installed-desktop"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Publish and compile repository installer
+        run: |
+          if ((git rev-parse HEAD) -ne 'ed9d89b0289681e004bf981a828ad66431009e6f') { throw 'Wrong revision' }
+          New-Item -ItemType Directory -Force TestResults | Out-Null
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained true -warnaserror -p:UseSharedCompilation=false -m:1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/runtime_pack_audit.py --runtimeconfig src/VaultSync.UI/bin/Release/net10.0-windows10.0.19041.0/win-x64/publish/VaultSync.UI.runtimeconfig.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $iscc)) { $iscc = (Get-Command iscc -ErrorAction Stop).Source }
+          & $iscc "/O$PWD/dist/windows" 'installer/VaultSyncInstaller.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist/windows/*.exe | Get-FileHash -Algorithm SHA256 | ConvertTo-Json | Set-Content TestResults/installer-hash.json
+      - name: Install in disposable runner and verify installed payload
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'vs-install-smoke'
+          $witness = Join-Path $env:RUNNER_TEMP 'vs-install-witness.txt'
+          'independent sentinel' | Set-Content $witness
+          $hash = (Get-FileHash $witness).Hash
+          $setup = @(Get-ChildItem dist/windows/VaultSync-Setup-*.exe)
+          if ($setup.Count -ne 1) { throw 'Unexpected installer inventory' }
+          $p = Start-Process $setup[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="{0}"' -f $root),('/LOG="{0}"' -f "$PWD/TestResults/install.log")) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Install exit $($p.ExitCode)" }
+          $exe = Join-Path $root 'VaultSync.UI.exe'
+          if (!(Test-Path $exe -PathType Leaf)) { throw 'Installed executable missing' }
+          $publish = 'src/VaultSync.UI/bin/Release/net10.0-windows10.0.19041.0/win-x64/publish'
+          foreach ($name in @('VaultSync.UI.exe','VaultSync.UI.dll','libSkiaSharp.dll','libHarfBuzzSharp.dll','coreclr.dll')) {
+            if ((Get-FileHash (Join-Path $root $name)).Hash -ne (Get-FileHash (Join-Path $publish $name)).Hash) { throw "Installed payload mismatch: $name" }
+          }
+          python scripts/runtime_pack_audit.py --runtimeconfig "$root/VaultSync.UI.runtimeconfig.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = Start-Process $exe -PassThru -RedirectStandardOutput "$PWD/TestResults/app.stdout" -RedirectStandardError "$PWD/TestResults/app.stderr"
+          try {
+            $visible = $false
+            for ($i=0; $i -lt 45; $i++) {
+              Start-Sleep -Seconds 1
+              $app.Refresh()
+              if ($app.HasExited) { throw "Application exited: $($app.ExitCode)" }
+              if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $visible = $true; break }
+            }
+            if (!$visible) { throw 'No main window handle on hosted runner' }
+            $app.MainWindowTitle | Set-Content TestResults/window-title.txt
+            Start-Sleep -Seconds 5
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Application exited after window creation' }
+          } finally {
+            if (!$app.HasExited) { $app.CloseMainWindow() | Out-Null; if (!$app.WaitForExit(5000)) { Stop-Process -Id $app.Id -Force } }
+          }
+          $uninstall = @(Get-ChildItem $root/unins*.exe)
+          if ($uninstall.Count -ne 1) { throw 'Unexpected uninstaller inventory' }
+          $u = Start-Process $uninstall[0].FullName -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/LOG="{0}"' -f "$PWD/TestResults/uninstall.log")) -PassThru -Wait
+          if ($u.ExitCode -ne 0 -or (Test-Path $exe)) { throw 'Uninstall failed' }
+          if ((Get-FileHash $witness).Hash -ne $hash) { throw 'Independent witness changed' }
+          'Installed executable verified; window created; uninstall preserved witness.' | Tee-Object TestResults/summary.txt
+      - name: Preserve Windows receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-install-receipts
+          path: TestResults/
+          if-no-files-found: warn
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Publish and build repository disk image
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          mkdir -p TestResults
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r osx-arm64 --self-contained true -o "$RUNNER_TEMP/publish" -warnaserror -p:UseSharedCompilation=false -m:1
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$RUNNER_TEMP/publish/VaultSync.UI.runtimeconfig.json"
+          bash scripts/thin_macos_native_libraries.sh arm64 "$RUNNER_TEMP/publish"
+          version="$(python3 -c 'import json; print(json.load(open("release/release-metadata.json"))["activeRelease"]["version"])')"
+          bash scripts/build_macos_dmg.sh "$version" arm64 "$RUNNER_TEMP/publish"
+          shasum -a 256 dist/macos/*.dmg > TestResults/dmg-sha256.txt
+      - name: Mount image read-only and qualify copied application bundle
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/vs-mount"
+          install="$RUNNER_TEMP/vs-apps"
+          mkdir -p "$mount" "$install"
+          dmg="$(find dist/macos -maxdepth 1 -name '*apple-silicon.dmg' -print -quit)"
+          test -n "$dmg"
+          hdiutil attach "$dmg" -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" || true' EXIT
+          ditto "$mount/VaultSync.app" "$install/VaultSync.app"
+          bundle="$install/VaultSync.app"
+          codesign --verify --deep --strict "$bundle"
+          plutil -lint "$bundle/Contents/Info.plist"
+          exe="$bundle/Contents/MacOS/VaultSync.UI"
+          test -x "$exe"
+          cmp "$RUNNER_TEMP/publish/VaultSync.UI" "$exe"
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$bundle/Contents/MacOS/VaultSync.UI.runtimeconfig.json"
+          for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
+            lipo "$bundle/Contents/MacOS/$f" -verify_arch arm64
+            file "$bundle/Contents/MacOS/$f" | tee -a TestResults/bundle-architecture.txt
+          done
+          echo 'Read-only DMG mounted, bundle copied and ad-hoc signature verified; GUI launch not attempted on macOS.' | tee TestResults/summary.txt
+      - name: Preserve macOS receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-bundle-receipts
+          path: TestResults/
+          if-no-files-found: warn
