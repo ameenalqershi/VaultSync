@@ -1,0 +1,67 @@
+name: 1.9.0 remaining release RID dependency qualification
+on:
+  push:
+    branches: ["qa/1.9.0-dependabot-extra-rids"]
+permissions:
+  contents: read
+jobs:
+  publish:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, rid: linux-arm64, arch: aarch64 }
+          - { os: macos-15, rid: osx-x64, arch: x86_64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ed9d89b0289681e004bf981a828ad66431009e6f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Verify exact revision and publish self-contained
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ed9d89b0289681e004bf981a828ad66431009e6f
+          mkdir -p TestResults
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r "${{ matrix.rid }}" --self-contained true -o "$RUNNER_TEMP/publish" -warnaserror -p:UseSharedCompilation=false -p:NuGetAudit=true -p:NuGetAuditMode=all -m:1
+      - name: Audit runtime and native architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/publish"
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$p/VaultSync.UI.runtimeconfig.json"
+          cp "$p/VaultSync.UI.runtimeconfig.json" "$p/VaultSync.UI.deps.json" TestResults/
+          if [ "${{ matrix.rid }}" = linux-arm64 ]; then
+            for f in VaultSync.UI libSkiaSharp.so libHarfBuzzSharp.so libcoreclr.so; do
+              test -s "$p/$f"
+              file "$p/$f" | tee -a TestResults/architecture.txt
+              readelf -h "$p/$f" | grep -E 'Machine:.*AArch64' | tee -a TestResults/architecture.txt
+            done
+          else
+            for f in VaultSync.UI libSkiaSharp.dylib libHarfBuzzSharp.dylib libcoreclr.dylib; do
+              test -s "$p/$f"
+              file "$p/$f" | tee -a TestResults/architecture.txt
+              lipo -verify_arch x86_64 "$p/$f"
+              lipo -archs "$p/$f" | tee -a TestResults/architecture.txt
+            done
+          fi
+          python3 - <<'PY'
+          import json, pathlib
+          d = json.loads(pathlib.Path("TestResults/VaultSync.UI.deps.json").read_text())
+          libs = d["libraries"]
+          for key in ("SkiaSharp/4.159.0", "HarfBuzzSharp/15.0.0.100", "Avalonia/12.2.1"):
+              assert key in libs, key
+          print("Expected managed dependency identities verified.")
+          PY
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rid-${{ matrix.rid }}
+          path: TestResults/
+          if-no-files-found: warn
