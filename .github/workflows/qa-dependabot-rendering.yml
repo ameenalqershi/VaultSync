@@ -150,7 +150,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Existing application chart and responsive layout tests
         run: |
-          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release -p:TreatWarningsAsErrors=true --filter "FullyQualifiedName~StorageChartTests|FullyQualifiedName~DashboardResponsiveLayoutTests|FullyQualifiedName~RecoveryLocalizationTests" --logger "trx;LogFileName=ui-focused.trx" --results-directory TestResults
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release -m:1 -p:UseSharedCompilation=false -p:TreatWarningsAsErrors=true --filter "FullyQualifiedName~StorageChartTests|FullyQualifiedName~DashboardResponsiveLayoutTests|FullyQualifiedName~RecoveryLocalizationTests" --logger "trx;LogFileName=ui-focused.trx" --results-directory TestResults
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve native evidence
         if: always()
