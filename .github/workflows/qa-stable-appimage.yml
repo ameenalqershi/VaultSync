@@ -1,0 +1,121 @@
+name: 1.8.11 real AppImage persistence smoke
+on:
+  push:
+    branches: ["qa/1.8.11-appimage-persistence"]
+permissions:
+  contents: read
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 6e5486177878f341f748445da38a5cb95e33e419
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build actual unpublished AppImage and verify released predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6e5486177878f341f748445da38a5cb95e33e419
+          mkdir -p evidence
+          qa_root=$(mktemp -d "$HOME/vaultsync-appimage-qa.XXXXXX")
+          echo "VS_IMAGE_QA=$qa_root" >> "$GITHUB_ENV"
+          export VS_IMAGE_QA="$qa_root"
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0,'scripts')
+          from qualify_updater import download_base
+          download_base('1.8.10','VaultSync-1.8.10-linux-x64.AppImage',pathlib.Path(os.environ['VS_IMAGE_QA'])/'previous.AppImage')
+          PY
+          chmod +x "$qa_root/previous.AppImage"
+          publish=src/VaultSync.UI/bin/Release/net10.0/linux-x64/publish
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -p:VaultSyncReleaseChannel=stable -p:VaultSyncPackageKind=linux-multi-format -p:VaultSyncUpdateSource=github -p:VaultSyncOfficialBuild=false -p:VaultSyncSignatureStatus=unsigned -p:SourceRevisionId=6e5486177878f341f748445da38a5cb95e33e419
+          bash scripts/build_linux_release.sh 1.8.11 x64 "$publish"
+          cp dist/linux/VaultSync-1.8.11-linux-x64.AppImage "$qa_root/candidate.AppImage"
+          chmod +x "$qa_root/candidate.AppImage"
+          sha256sum "$qa_root/"*.AppImage | tee evidence/packages.sha256
+      - name: Test production installation helper with real package bytes
+        run: |
+          set -euo pipefail
+          cat > tests/VaultSync.Core.Tests/RealAppImageQaTests.cs <<'CS'
+          using System;
+          using System.IO;
+          using System.Security.Cryptography;
+          using VaultSync.UI.Services;
+          using Xunit;
+
+          namespace VaultSync.Core.Tests;
+
+          public sealed class RealAppImageQaTests
+          {
+              [Fact]
+              public void UpgradeRealImageAndPersistentLauncher()
+              {
+                  if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+                  string root = Environment.GetEnvironmentVariable("VS_IMAGE_QA") ?? throw new InvalidOperationException();
+                  string old = Path.Combine(root, "previous.AppImage");
+                  string candidate = Path.Combine(root, "candidate.AppImage");
+                  string home = Directory.CreateDirectory(Path.Combine(root, "isolated home")).FullName;
+                  string data = Directory.CreateDirectory(Path.Combine(home, "data")).FullName;
+                  string current = Path.Combine(home, "existing.AppImage");
+                  File.Copy(old, current);
+                  string sentinel = Path.Combine(home, "sentinel.txt");
+                  File.WriteAllText(sentinel, "preserve user data");
+                  string oldHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(old)));
+                  string hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate)));
+                  long size = new FileInfo(candidate).Length;
+                  Assert.NotEqual(oldHash, hash);
+                  Assert.Throws<InvalidDataException>(() => LinuxAppImageInstallation.Install(candidate, size, oldHash, current, data, home));
+                  Assert.Equal(oldHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
+                  Assert.Equal(current, LinuxAppImageInstallation.Install(candidate, size, hash, current, data, home));
+                  Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
+                  string installed = LinuxAppImageInstallation.Install(candidate, size, hash, null, data, home);
+                  Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(installed))));
+                  Assert.True(File.GetUnixFileMode(installed).HasFlag(UnixFileMode.UserExecute));
+                  Assert.Contains($"Exec=\"{installed}\" %U", File.ReadAllText(Path.Combine(data,"applications","io.github.atachelicopter.vaultsync.desktop")));
+                  Assert.Equal("preserve user data", File.ReadAllText(sentinel));
+                  File.WriteAllText(Path.Combine(root,"installed-path.txt"),installed);
+              }
+          }
+          CS
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1 --filter FullyQualifiedName~RealAppImageQaTests --logger "trx;LogFileName=real-image.trx" --results-directory "$PWD/evidence"
+      - name: Launch persistent installed AppImage using virtual X11 and extract-and-run
+        run: |
+          set -euo pipefail
+          if ! command -v xvfb-run >/dev/null; then sudo -n apt-get update; sudo -n apt-get install -y xvfb; fi
+          python3 - <<'PY'
+          import os, pathlib, subprocess, time, signal, json, hashlib
+          root=pathlib.Path(os.environ['VS_IMAGE_QA'])
+          installed=pathlib.Path((root/'installed-path.txt').read_text())
+          results=[]
+          for name, image in [('released',root/'previous.AppImage'),('updated',installed)]:
+              profile=root/('profile-'+name)
+              profile.mkdir()
+              env=dict(os.environ,APPIMAGE_EXTRACT_AND_RUN='1',VAULTSYNC_CONFIG_DIR=str(profile),XDG_DATA_HOME=str(profile/'data'),XDG_CONFIG_HOME=str(profile/'config'),XDG_CACHE_HOME=str(profile/'cache'))
+              with open('evidence/'+name+'-startup.log','wb') as out:
+                  p=subprocess.Popen(['xvfb-run','-a',str(image)],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+                  try:
+                      time.sleep(12)
+                      if p.poll() is not None: raise RuntimeError(name+' startup failed: '+str(p.returncode))
+                      results.append({'stage':name,'alive_after_seconds':12})
+                  finally:
+                      if p.poll() is None:
+                          os.killpg(p.pid,signal.SIGTERM)
+                          p.wait(timeout=30)
+          assert (root/'isolated home'/'sentinel.txt').read_text()=='preserve user data'
+          pathlib.Path('evidence/startup.json').write_text(json.dumps({'results':results,'scope':'virtual X11, extract-and-run; no real desktop login or interactive updater UI'},indent=2))
+          PY
+      - name: Preserve QA evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-appimage-persistence
+          path: evidence/
+          if-no-files-found: warn
