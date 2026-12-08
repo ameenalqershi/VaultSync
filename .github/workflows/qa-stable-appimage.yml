@@ -90,10 +90,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo -n apt-get update
-          sudo -n apt-get install -y xvfb xauth x11-utils
+          sudo -n apt-get install -y xvfb xauth x11-utils dbus-x11
           xvfb-run -a -e "$PWD/evidence/xvfb-preflight.log" xdpyinfo > evidence/display.txt
           python3 - <<'PY'
-          import os, pathlib, subprocess, time, signal, json
+          import os, pathlib, subprocess, time, signal, json, shutil
           root=pathlib.Path(os.environ['VS_IMAGE_QA'])
           evidence=pathlib.Path('evidence').resolve()
           installed=pathlib.Path((root/'installed-path.txt').read_text())
@@ -104,6 +104,11 @@ jobs:
               extract=root/('extract-'+name)
               extract.mkdir()
               env=dict(os.environ,VAULTSYNC_CONFIG_DIR=str(profile),XDG_DATA_HOME=str(profile/'data'),XDG_CONFIG_HOME=str(profile/'config'),XDG_CACHE_HOME=str(profile/'cache'))
+              for folder in ('data','config','cache','runtime','home'):
+                  (profile/folder).mkdir(mode=0o700)
+              env.update(HOME=str(profile/'home'),XDG_RUNTIME_DIR=str(profile/'runtime'),XDG_SESSION_TYPE='x11')
+              env.pop('WAYLAND_DISPLAY',None)
+              env.pop('DBUS_SESSION_BUS_ADDRESS',None)
               record={'stage':name,'image':str(image)}
               try:
                   with (evidence/(name+'-extract.log')).open('wb') as out:
@@ -112,8 +117,11 @@ jobs:
                   app=appdir/'AppRun'
                   assert app.is_file(), 'Missing AppRun'
                   env.update(APPIMAGE=str(image),APPDIR=str(appdir))
+                  with (evidence/(name+'-ldd.log')).open('wb') as out:
+                      subprocess.run(['ldd',str(appdir/'usr/bin/VaultSync.UI')],stdout=out,stderr=subprocess.STDOUT,timeout=30)
+                  assert (appdir/'usr/bin/VaultSync.UI').is_file()
                   with (evidence/(name+'-startup.log')).open('wb') as out:
-                      p=subprocess.Popen(['xvfb-run','-a','-e',str(evidence/(name+'-xvfb.log')),str(app)],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True,cwd=profile)
+                      p=subprocess.Popen(['xvfb-run','-a','-e',str(evidence/(name+'-xvfb.log')),'dbus-run-session','--',str(app)],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True,cwd=profile)
                       try:
                           time.sleep(12)
                           record['exit_code']=p.poll()
@@ -124,6 +132,10 @@ jobs:
                               p.wait(timeout=30)
               except Exception as ex:
                   record['error']=str(ex)
+              for folder in (profile/'data'/'VaultSync',profile/'home'/'.local'/'share'/'VaultSync'):
+                  if folder.is_dir():
+                      for log in folder.rglob('session-*.log'):
+                          shutil.copyfile(log,evidence/(name+'-'+log.name))
               results.append(record)
           assert (root/'isolated home'/'sentinel.txt').read_text()=='preserve user data'
           summary={'results':results,'scope':'real packages extracted separately, AppRun under virtual X11; not FUSE runtime, actual login, or interactive updater UI'}
