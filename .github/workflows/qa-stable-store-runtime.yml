@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 25
     defaults:
       run:
-        shell: pwsh
+        shell: powershell
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -40,6 +40,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $package = @(Get-ChildItem store-work -File -Filter '*.msix')
           if ($package.Count -ne 1) { throw 'Expected one MSIX' }
+          Import-Module Appx -ErrorAction Stop
           $identity = 'FlavioGiacchetti.480851279F98B'
           if (Get-AppxPackage -Name $identity) { throw 'Runner already contains this package' }
           $publisher = 'CN=D0FF8AE9-15EE-487F-B2F3-0913EFDA0CED'
@@ -60,6 +61,7 @@ jobs:
       - name: Exercise installed packaged app activation
         run: |
           $ErrorActionPreference = 'Stop'
+          Import-Module Appx -ErrorAction Stop
           $installed = Get-AppxPackage -Name 'FlavioGiacchetti.480851279F98B'
           if (!$installed) { throw 'No installed test package' }
           $expected = Join-Path $installed.InstallLocation 'VaultSync.UI/VaultSync.UI.exe'
