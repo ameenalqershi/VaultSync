@@ -71,7 +71,7 @@ jobs:
                   string hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate)));
                   long size = new FileInfo(candidate).Length;
                   Assert.NotEqual(oldHash, hash);
-                  Assert.Throws<InvalidDataException>(() => LinuxAppImageInstallation.Install(candidate, size, oldHash, current, data, home));
+                  Assert.Throws<InvalidDataException>(() => { if (OperatingSystem.IsLinux()) LinuxAppImageInstallation.Install(candidate, size, oldHash, current, data, home); });
                   Assert.Equal(oldHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
                   Assert.Equal(current, LinuxAppImageInstallation.Install(candidate, size, hash, current, data, home));
                   Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
