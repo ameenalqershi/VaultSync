@@ -1,0 +1,90 @@
+name: 1.8.11 isolated Store candidate install and launch
+on:
+  push:
+    branches: ["qa/1.8.11-store-runtime"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  store-runtime:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 6e5486177878f341f748445da38a5cb95e33e419
+          persist-credentials: false
+      - name: Fetch exact official unpublished Store artifact and verify digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne '6e5486177878f341f748445da38a5cb95e33e419') { throw 'Wrong source' }
+          New-Item -ItemType Directory -Force evidence,store-input,store-work | Out-Null
+          gh run download 48123389136 -R ATAC-Helicopter/VaultSync -n windows-store-upload -D store-input
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $upload = @(Get-ChildItem store-input -Recurse -File -Filter '*.msixupload')
+          if ($upload.Count -ne 1) { throw 'Expected exactly one upload' }
+          $hash = (Get-FileHash $upload[0].FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne '13301592b24a77c4a5204a06ed0297afd44ccdf7087934a4717a6a7ffad1322a') { throw 'Wrong official artifact bytes' }
+          python scripts/verify_store_upload.py $upload[0].FullName --version 1.8.11 --source-manifest packaging/VaultSync.Store/Package.appxmanifest | Tee-Object evidence/package.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory($upload[0].FullName, (Resolve-Path store-work).Path)
+      - name: Locally sign disposable copy and install without publishing
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = @(Get-ChildItem store-work -File -Filter '*.msix')
+          if ($package.Count -ne 1) { throw 'Expected one MSIX' }
+          $identity = 'FlavioGiacchetti.480851279F98B'
+          if (Get-AppxPackage -Name $identity) { throw 'Runner already contains this package' }
+          $publisher = 'CN=D0FF8AE9-15EE-487F-B2F3-0913EFDA0CED'
+          # A throwaway test certificate is created only on this disposable runner.
+          # No certificate, private key or locally signed package is exported/uploaded.
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $publisher -CertStoreLocation Cert:/CurrentUser/My -NotAfter (Get-Date).AddDays(1)
+          $cert.Thumbprint | Set-Content store-work/thumbprint.txt
+          Export-Certificate -Cert $cert -FilePath store-work/local-test.cer | Out-Null
+          Import-Certificate -FilePath store-work/local-test.cer -CertStoreLocation Cert:/LocalMachine/TrustedPeople | Out-Null
+          $tool = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin" -Recurse -File -Filter signtool.exe | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Windows SDK SignTool not found' }
+          & $tool.FullName sign /fd SHA256 /sha1 $cert.Thumbprint $package[0].FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-AppxPackage -Path $package[0].FullName -ErrorAction Stop
+          $installed = Get-AppxPackage -Name $identity
+          if (!$installed -or $installed.Version.ToString() -ne '1.8.11.0') { throw 'Unexpected installed identity/version' }
+          $installed | Select-Object Name,Version,Architecture,PackageFamilyName,InstallLocation | ConvertTo-Json | Set-Content evidence/installed.json
+      - name: Exercise installed packaged app activation
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installed = Get-AppxPackage -Name 'FlavioGiacchetti.480851279F98B'
+          if (!$installed) { throw 'No installed test package' }
+          $expected = Join-Path $installed.InstallLocation 'VaultSync.UI/VaultSync.UI.exe'
+          $app = $installed.PackageFamilyName + '!VaultSync'
+          Start-Process explorer.exe -ArgumentList "shell:AppsFolder\$app"
+          Start-Sleep -Seconds 15
+          $process = @(Get-Process -Name VaultSync.UI -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $expected })
+          if ($process.Count -eq 0) { throw 'Packaged app activation not observed; interactive session may be unavailable' }
+          $process | Select-Object Id,Path,SessionId | ConvertTo-Json | Set-Content evidence/activation.json
+          $process | Stop-Process -Force
+          'Local disposable test-signing and package activation only; not Microsoft Store delivery, production signing, or upgrade from a Store-installed predecessor.' | Set-Content evidence/scope.txt
+      - name: Remove test package and test trust
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (Test-Path store-work/thumbprint.txt) {
+            $thumb = (Get-Content store-work/thumbprint.txt -Raw).Trim()
+            Get-AppxPackage -Name 'FlavioGiacchetti.480851279F98B' | Remove-AppxPackage -ErrorAction Continue
+            Remove-Item "Cert:/LocalMachine/TrustedPeople/$thumb" -ErrorAction SilentlyContinue
+            Remove-Item "Cert:/CurrentUser/My/$thumb" -ErrorAction SilentlyContinue
+          }
+      - name: Retain evidence only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-store-runtime-evidence
+          path: evidence/
+          if-no-files-found: warn
