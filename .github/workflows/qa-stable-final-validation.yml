@@ -1,0 +1,167 @@
+name: 1.8.11 independent native upgrade and coverage diagnostics
+on:
+  push:
+    branches: ["qa/1.8.11-final-validation"]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  SOURCE_SHA: 6e5486177878f341f748445da38a5cb95e33e419
+jobs:
+  native-upgrade:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            rid: linux-x64
+            arch: x64
+            suffix: linux-x64
+            platform: linux
+            kind: linux-multi-format
+          - os: ubuntu-24.04-arm
+            rid: linux-arm64
+            arch: arm64
+            suffix: linux-arm64
+            platform: linux
+            kind: linux-multi-format
+          - os: macos-15
+            rid: osx-arm64
+            arch: arm64
+            suffix: macos-apple-silicon
+            platform: macos
+            kind: macos-dmg
+          - os: macos-15-intel
+            rid: osx-x64
+            arch: x64
+            suffix: macos-intel
+            platform: macos
+            kind: macos-dmg
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      RID: ${{ matrix.rid }}
+      ARCH: ${{ matrix.arch }}
+      SUFFIX: ${{ matrix.suffix }}
+      PLATFORM: ${{ matrix.platform }}
+      KIND: ${{ matrix.kind }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 6e5486177878f341f748445da38a5cb95e33e419
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Exact source and dependency audit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          mkdir -p evidence
+          printf '%s\n' "$SOURCE_SHA" > evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+      - name: Build and run complete Core suite
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1 --logger "trx;LogFileName=core.trx" --results-directory "$PWD/evidence"
+      - name: Build native candidate and official package format
+        run: |
+          set -euo pipefail
+          publish="src/VaultSync.UI/bin/Release/net10.0/$RID/publish"
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r "$RID" --self-contained true -p:VaultSyncReleaseChannel=stable "-p:VaultSyncPackageKind=$KIND" -p:VaultSyncUpdateSource=github -p:VaultSyncOfficialBuild=false -p:VaultSyncSignatureStatus=unsigned "-p:SourceRevisionId=$SOURCE_SHA"
+          python3 scripts/runtime_pack_audit.py --runtimeconfig "$publish/VaultSync.UI.runtimeconfig.json"
+          if [[ "$PLATFORM" == linux ]]; then
+            bash scripts/build_linux_release.sh 1.8.11 "$ARCH" "$publish"
+            patchroot="$publish"
+          else
+            bash scripts/thin_macos_native_libraries.sh "$ARCH" "$publish"
+            bash scripts/build_macos_dmg.sh 1.8.11 "$ARCH" "$publish"
+            patchroot="dist/macos/staging/$ARCH/VaultSync.app"
+            codesign --verify --deep --strict "$patchroot"
+          fi
+          mkdir -p patches/v1.8.11
+          python3 scripts/build_patch.py --base-dir "$patchroot" --out-zip "patches/v1.8.11/vaultsync-patch-$SUFFIX.zip" --out-manifest "patches/v1.8.11/vaultsync-patch-$SUFFIX.json" --platform "$PLATFORM" --previous 1.8.10 --target 1.8.11
+          git diff --exit-code -- src scripts
+      - name: Released predecessor upgrade using unmodified official harness
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ "$PLATFORM" == linux ]] && ! command -v xvfb-run >/dev/null; then
+            sudo -n apt-get update
+            sudo -n apt-get install -y xvfb
+          fi
+          python3 scripts/qualify_updater.py --assets "$PWD" --previous 1.8.10 --target 1.8.11 --evidence "$PWD/evidence/updater"
+      - name: Retain native upgrade evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-upgrade-${{ matrix.rid }}
+          path: evidence/
+          if-no-files-found: error
+  coverage-diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 6e5486177878f341f748445da38a5cb95e33e419
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build exact candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Diagnose full JSON and OpenCover without changing tests or official gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          for format in json opencover; do
+            mkdir -p "evidence/$format"
+            dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --results-directory "$PWD/evidence/$format" --logger "trx;LogFileName=tests.trx" --collect:"XPlat Code Coverage;Format=$format" 2>&1 | tee "evidence/$format/output.log"
+          done
+          for module in VaultSync.Core VaultSync.UI VaultSync.CLI; do
+            mkdir -p "evidence/$module"
+            dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --results-directory "$PWD/evidence/$module" --logger "trx;LogFileName=tests.trx" --collect:"XPlat Code Coverage;Format=opencover" -- "DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Include=[$module]*" 2>&1 | tee "evidence/$module/output.log"
+          done
+          python3 - <<'PY'
+          import json, pathlib, xml.etree.ElementTree as ET
+          root=pathlib.Path('evidence')
+          summary={}
+          for folder in root.iterdir():
+              if not folder.is_dir(): continue
+              reports=list(folder.rglob('coverage.*'))
+              result={'reports':[str(p) for p in reports], 'invalid_xml_character': 'invalid character' in (folder/'output.log').read_text(errors='replace')}
+              for p in reports:
+                  if p.suffix=='.xml':
+                      xml=ET.parse(p).getroot()
+                      result['modules']=[m.findtext('ModulePath') for m in xml.findall('.//Module')]
+                      result['visited']=sum(int(s.get('vc','0'))>0 for s in xml.findall('.//SequencePoint'))
+                  if p.suffix=='.json':
+                      data=json.loads(p.read_text())
+                      result['json_modules']=list(data)
+              summary[folder.name]=result
+          (root/'coverage-diagnostic.json').write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary,indent=2))
+          if not summary.get('opencover',{}).get('visited',0):
+              raise SystemExit('Full OpenCover gate remains blocked; scoped reports are diagnostic only')
+          PY
+      - name: Preserve coverage diagnosis
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-coverage-diagnostic
+          path: evidence/
+          if-no-files-found: warn
