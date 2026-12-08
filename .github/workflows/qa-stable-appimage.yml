@@ -143,6 +143,51 @@ jobs:
           print(json.dumps(summary,indent=2))
           if not all(r.get('alive_after_12_seconds') for r in results): raise SystemExit('At least one startup not qualified')
           PY
+      - name: Validate actual generated login entry and exercise its desktop launch
+        run: |
+          set -euo pipefail
+          sudo -n apt-get install -y desktop-file-utils libglib2.0-bin
+          python3 - <<'PY'
+          import os, pathlib, subprocess, time, signal, json, shutil
+          root=pathlib.Path(os.environ['VS_IMAGE_QA'])
+          evidence=pathlib.Path('evidence').resolve()
+          installed=pathlib.Path((root/'installed-path.txt').read_text())
+          entry=root/'profile-updated/config/autostart/vaultsync.desktop'
+          if not entry.is_file(): raise RuntimeError('Missing application-generated autostart entry')
+          shutil.copyfile(entry,evidence/'vaultsync-autostart.desktop')
+          subprocess.run(['desktop-file-validate',str(entry)],check=True)
+          lines=entry.read_text().splitlines()
+          assert 'Exec="'+str(installed)+'"' in lines, lines
+          assert 'X-GNOME-Autostart-enabled=true' in lines
+          profile=root/'profile-desktop-entry'
+          for folder in ('data','config','cache','runtime','home'):
+              (profile/folder).mkdir(parents=True,mode=0o700)
+          env=dict(os.environ,HOME=str(profile/'home'),VAULTSYNC_CONFIG_DIR=str(profile),XDG_DATA_HOME=str(profile/'data'),XDG_CONFIG_HOME=str(profile/'config'),XDG_CACHE_HOME=str(profile/'cache'),XDG_RUNTIME_DIR=str(profile/'runtime'),XDG_SESSION_TYPE='x11',APPIMAGE_EXTRACT_AND_RUN='1')
+          for name in ('WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','APPIMAGE','APPDIR'):
+              env.pop(name,None)
+          # Exercise the exact generated entry with GIO inside an initialized
+          # virtual desktop session. This is not a real display-manager login.
+          script='gio launch "$1" && sleep 25'
+          with (evidence/'desktop-launch.log').open('wb') as out:
+              p=subprocess.Popen(['xvfb-run','-a','-e',str(evidence/'desktop-xvfb.log'),'dbus-run-session','--','bash','-c',script,'qa',str(entry)],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+              try:
+                  ready=False
+                  deadline=time.monotonic()+23
+                  while time.monotonic()<deadline and p.poll() is None:
+                      logs=list((profile/'data').rglob('session-*.log'))
+                      if any('MainWindow opened' in x.read_text(errors='replace') for x in logs):
+                          ready=True
+                          break
+                      time.sleep(1)
+                  if not ready: raise RuntimeError('Desktop entry did not open main window within smoke window')
+                  (evidence/'desktop-launch.json').write_text(json.dumps({'registered_entry':True,'persistent_path_verified':True,'main_window_opened':True,'scope':'GIO desktop entry launch under virtual X11; no actual login'},indent=2))
+              finally:
+                  for log in (profile/'data').rglob('session-*.log'):
+                      shutil.copyfile(log,evidence/('desktop-'+log.name))
+                  try: os.killpg(p.pid,signal.SIGTERM)
+                  except ProcessLookupError: pass
+                  p.wait(timeout=30)
+          PY
       - name: Preserve QA evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
