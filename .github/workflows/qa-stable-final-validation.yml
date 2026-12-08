@@ -43,11 +43,11 @@ jobs:
       run:
         shell: bash
     env:
-      RID: ${{ matrix.rid }}
-      ARCH: ${{ matrix.arch }}
-      SUFFIX: ${{ matrix.suffix }}
-      PLATFORM: ${{ matrix.platform }}
-      KIND: ${{ matrix.kind }}
+      QA_RID: ${{ matrix.rid }}
+      QA_ARCH: ${{ matrix.arch }}
+      QA_SUFFIX: ${{ matrix.suffix }}
+      QA_PLATFORM: ${{ matrix.platform }}
+      QA_KIND: ${{ matrix.kind }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -73,27 +73,27 @@ jobs:
       - name: Build native candidate and official package format
         run: |
           set -euo pipefail
-          publish="src/VaultSync.UI/bin/Release/net10.0/$RID/publish"
-          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r "$RID" --self-contained true -p:VaultSyncReleaseChannel=stable "-p:VaultSyncPackageKind=$KIND" -p:VaultSyncUpdateSource=github -p:VaultSyncOfficialBuild=false -p:VaultSyncSignatureStatus=unsigned "-p:SourceRevisionId=$SOURCE_SHA"
+          publish="src/VaultSync.UI/bin/Release/net10.0/$QA_RID/publish"
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r "$QA_RID" --self-contained true -p:VaultSyncReleaseChannel=stable "-p:VaultSyncPackageKind=$QA_KIND" -p:VaultSyncUpdateSource=github -p:VaultSyncOfficialBuild=false -p:VaultSyncSignatureStatus=unsigned "-p:SourceRevisionId=$SOURCE_SHA"
           python3 scripts/runtime_pack_audit.py --runtimeconfig "$publish/VaultSync.UI.runtimeconfig.json"
-          if [[ "$PLATFORM" == linux ]]; then
-            bash scripts/build_linux_release.sh 1.8.11 "$ARCH" "$publish"
+          if [[ "$QA_PLATFORM" == linux ]]; then
+            bash scripts/build_linux_release.sh 1.8.11 "$QA_ARCH" "$publish"
             patchroot="$publish"
           else
-            bash scripts/thin_macos_native_libraries.sh "$ARCH" "$publish"
-            bash scripts/build_macos_dmg.sh 1.8.11 "$ARCH" "$publish"
-            patchroot="dist/macos/staging/$ARCH/VaultSync.app"
+            bash scripts/thin_macos_native_libraries.sh "$QA_ARCH" "$publish"
+            bash scripts/build_macos_dmg.sh 1.8.11 "$QA_ARCH" "$publish"
+            patchroot="dist/macos/staging/$QA_ARCH/VaultSync.app"
             codesign --verify --deep --strict "$patchroot"
           fi
           mkdir -p patches/v1.8.11
-          python3 scripts/build_patch.py --base-dir "$patchroot" --out-zip "patches/v1.8.11/vaultsync-patch-$SUFFIX.zip" --out-manifest "patches/v1.8.11/vaultsync-patch-$SUFFIX.json" --platform "$PLATFORM" --previous 1.8.10 --target 1.8.11
+          python3 scripts/build_patch.py --base-dir "$patchroot" --out-zip "patches/v1.8.11/vaultsync-patch-$QA_SUFFIX.zip" --out-manifest "patches/v1.8.11/vaultsync-patch-$QA_SUFFIX.json" --platform "$QA_PLATFORM" --previous 1.8.10 --target 1.8.11
           git diff --exit-code -- src scripts
       - name: Released predecessor upgrade using unmodified official harness
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$PLATFORM" == linux ]] && ! command -v xvfb-run >/dev/null; then
+          if [[ "$QA_PLATFORM" == linux ]] && ! command -v xvfb-run >/dev/null; then
             sudo -n apt-get update
             sudo -n apt-get install -y xvfb
           fi
