@@ -188,6 +188,51 @@ jobs:
                   except ProcessLookupError: pass
                   p.wait(timeout=30)
           PY
+      - name: Exercise real XFCE session autostart without manually launching the entry
+        run: |
+          set -euo pipefail
+          sudo -n apt-get install -y --no-install-recommends xfce4-session xfwm4 xfce4-panel xfdesktop4 xfce4-settings
+          python3 - <<'PY'
+          import os, pathlib, subprocess, time, signal, json, shutil
+          root=pathlib.Path(os.environ['VS_IMAGE_QA'])
+          evidence=pathlib.Path('evidence').resolve()
+          source=root/'profile-updated/config/autostart/vaultsync.desktop'
+          profile=root/'profile-xfce-session'
+          for folder in ('data','config/autostart','cache','runtime','home'):
+              (profile/folder).mkdir(parents=True,mode=0o700)
+          target=profile/'config/autostart/vaultsync.desktop'
+          shutil.copyfile(source,target)
+          assert source.read_bytes()==target.read_bytes()
+          env=dict(os.environ,HOME=str(profile/'home'),VAULTSYNC_CONFIG_DIR=str(profile),XDG_DATA_HOME=str(profile/'data'),XDG_CONFIG_HOME=str(profile/'config'),XDG_CACHE_HOME=str(profile/'cache'),XDG_RUNTIME_DIR=str(profile/'runtime'),XDG_SESSION_TYPE='x11',XDG_CURRENT_DESKTOP='XFCE',DESKTOP_SESSION='xfce',APPIMAGE_EXTRACT_AND_RUN='1')
+          for name in ('WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','APPIMAGE','APPDIR','SESSION_MANAGER'):
+              env.pop(name,None)
+          # Start an actual desktop session manager in a disposable virtual display.
+          # Do not call gio launch or invoke VaultSync directly in this phase.
+          with (evidence/'xfce-session.log').open('wb') as out:
+              p=subprocess.Popen(['xvfb-run','-a','-e',str(evidence/'xfce-xvfb.log'),'dbus-run-session','--','xfce4-session'],env=env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True)
+              try:
+                  ready=False
+                  deadline=time.monotonic()+75
+                  while time.monotonic()<deadline and p.poll() is None:
+                      logs=list((profile/'data').rglob('session-*.log'))
+                      if any('MainWindow opened' in x.read_text(errors='replace') for x in logs):
+                          ready=True
+                          break
+                      time.sleep(1)
+                  result={'unchanged_generated_entry':True,'session_manager':'xfce4-session','main_window_opened_automatically':ready,'scope':'real XFCE session manager in Xvfb, not physical/display-manager login, FUSE or Wayland'}
+                  (evidence/'xfce-autostart.json').write_text(json.dumps(result,indent=2))
+                  print(json.dumps(result,indent=2))
+                  if not ready: raise RuntimeError('Session manager did not automatically open VaultSync')
+              finally:
+                  for log in (profile/'data').rglob('session-*.log'):
+                      shutil.copyfile(log,evidence/('xfce-'+log.name))
+                  try: os.killpg(p.pid,signal.SIGTERM)
+                  except ProcessLookupError: pass
+                  try: p.wait(timeout=30)
+                  except subprocess.TimeoutExpired:
+                      os.killpg(p.pid,signal.SIGKILL)
+                      p.wait(timeout=10)
+          PY
       - name: Preserve QA evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
