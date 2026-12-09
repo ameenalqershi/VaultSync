@@ -1,4 +1,4 @@
-name: 1.9 Microsoft XML invalid generated-name qualification
+name: 1.9 hybrid coverage format qualification
 on:
   push:
     branches: ["qa/1.9-microsoft-coverage-xml"]
@@ -32,107 +32,50 @@ jobs:
           sudo apt-get install -y gdisk
           dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
           dotnet build VaultSync.sln --configuration Release --no-restore -p:UseSharedCompilation=false -m:1 -warnaserror
-      - name: Inspect actual first-party assembly and portable PDB metadata
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/metadata-probe"
-          cat > "$RUNNER_TEMP/metadata-probe/probe.csproj" <<'XML'
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <OutputType>Exe</OutputType>
-              <TargetFramework>net10.0</TargetFramework>
-              <ImplicitUsings>enable</ImplicitUsings>
-            </PropertyGroup>
-          </Project>
-          XML
-          cat > "$RUNNER_TEMP/metadata-probe/Program.cs" <<'CS'
-          using System.Reflection.Metadata;
-          using System.Reflection.Metadata.Ecma335;
-          using System.Reflection.PortableExecutable;
-          using System.Text.Json;
-          using System.Xml;
-          var rows = new List<object>();
-          foreach (string dll in args)
-          {
-              using var pe = new PEReader(File.OpenRead(dll));
-              var md = pe.GetMetadataReader();
-              string pdb = Path.ChangeExtension(dll, ".pdb");
-              using var provider = MetadataReaderProvider.FromPortablePdbStream(File.OpenRead(pdb));
-              var debug = provider.GetMetadataReader();
-              foreach (var t in md.TypeDefinitions)
-              {
-                  var type = md.GetTypeDefinition(t);
-                  string typeName = md.GetString(type.Name);
-                  string qualified = typeName;
-                  var parent = type.GetDeclaringType();
-                  while (!parent.IsNil)
-                  {
-                      var p = md.GetTypeDefinition(parent);
-                      qualified = md.GetString(p.Name) + "+" + qualified;
-                      parent = p.GetDeclaringType();
-                  }
-                  foreach (var m in type.GetMethods())
-                  {
-                      string name = md.GetString(md.GetMethodDefinition(m).Name);
-                      if (!qualified.Any(c => !XmlConvert.IsXmlChar(c)) && !name.Any(c => !XmlConvert.IsXmlChar(c)))
-                          continue;
-                      var info = debug.GetMethodDebugInformation(MetadataTokens.MethodDebugInformationHandle(MetadataTokens.GetRowNumber(m)));
-                      var docs = new HashSet<string>();
-                      if (!info.Document.IsNil)
-                          docs.Add(debug.GetString(debug.GetDocument(info.Document).Name));
-                      foreach (var point in info.GetSequencePoints())
-                          if (!point.Document.IsNil)
-                              docs.Add(debug.GetString(debug.GetDocument(point.Document).Name));
-                      rows.Add(new { module = Path.GetFileName(dll), type = qualified, method = name, documents = docs.Order().ToArray() });
-                  }
-              }
-          }
-          Console.WriteLine(JsonSerializer.Serialize(rows));
-          CS
-          mapfile -t dlls < <(find src -path '*/bin/Release/net10.0/VaultSync.*.dll' -type f | while IFS= read -r f; do
-            base="$(basename "$f" .dll)"
-            project="$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$f")")")")")"
-            if [[ "$base" == "$project" && -f "${f%.dll}.pdb" ]]; then printf '%s\n' "$f"; fi
-          done)
-          test "${#dlls[@]}" -gt 0
-          dotnet run --project "$RUNNER_TEMP/metadata-probe/probe.csproj" -- "${dlls[@]}" > evidence/invalid-metadata.json
-          python3 - <<'PY'
-          import json
-          from collections import Counter
-          rows=json.load(open('evidence/invalid-metadata.json'))
-          assert rows, 'No invalid metadata discovered'
-          print(Counter(r['module'] for r in rows))
-          print('Invalid-name method count:',len(rows))
-          for r in rows[:4]: print(repr(r))
-          PY
-      - name: Collect Microsoft XML excluding methods with invalid generated names
+      - name: Collect main coverage with AXAML-only exclusion
         env:
           VAULTSYNC_REQUIRE_USB_STAGING_TESTS: "1"
         run: |
           set -euo pipefail
-          cat > evidence/coverage-settings.xml <<'XML'
-          <Configuration>
-            <CodeCoverage>
-              <Functions>
-                <Exclude>
-                  <Function>.*\x01.*</Function>
-                </Exclude>
-              </Functions>
-            </CodeCoverage>
-          </Configuration>
+          cat > evidence/coverage.runsettings <<'XML'
+          <RunSettings>
+            <DataCollectionRunSettings>
+              <DataCollectors>
+                <DataCollector friendlyName="XPlat Code Coverage">
+                  <Configuration>
+                    <Format>opencover</Format>
+                    <ExcludeByFile>**/*.axaml</ExcludeByFile>
+                  </Configuration>
+                </DataCollector>
+              </DataCollectors>
+            </DataCollectionRunSettings>
+          </RunSettings>
           XML
-          dotnet-coverage collect --settings evidence/coverage-settings.xml -f xml -o evidence/coverage-main.xml "dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --logger trx --results-directory evidence"
-          python3 scripts/validate_sonar_coverage.py evidence/coverage-main.xml
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --settings evidence/coverage.runsettings --results-directory evidence/main --logger trx --collect:"XPlat Code Coverage"
           python3 - <<'PY'
-          import xml.etree.ElementTree as ET
           from pathlib import Path
-          root=ET.parse('evidence/coverage-main.xml').getroot()
-          for module in root.findall('./modules/module'):
-              if module.get('name','').startswith('VaultSync.'):
-                  ranges=module.findall('./functions/function/ranges/range')
-                  print(module.get('name'), 'ranges', len(ranges), 'covered',sum(r.get('covered') in ('yes','partial') for r in ranges))
+          import xml.etree.ElementTree as ET
+          import json
+          paths=list(Path('evidence/main').rglob('coverage.opencover.xml'))
+          assert len(paths)==1, paths
+          root=ET.parse(paths[0]).getroot()
+          assert root.tag=='CoverageSession'
+          modules={}
+          for module in root.findall('./Modules/Module'):
+              name=module.findtext('ModuleName')
+              files={f.get('uid'):f.get('fullPath','') for f in module.findall('./Files/File')}
+              points=module.findall('.//SequencePoint')
+              covered=sum(int(p.get('vc','0'))>0 for p in points)
+              modules[name]={'points':len(points),'covered':covered}
+              assert not any(files.get(p.get('fileid'),'').lower().endswith('.axaml') for p in points), name
+          for required in ('VaultSync.Core','VaultSync.RecoveryController'):
+              matches=[v for k,v in modules.items() if k in (required,required+'.dll')]
+              assert matches and any(x['points']>0 and x['covered']>0 for x in matches), (required,modules)
+          print(json.dumps(modules,indent=2))
+          Path('evidence/coverage-modules.json').write_text(json.dumps(modules,indent=2))
           PY
       - name: Preserve existing native storage and admission coverage contracts
+        if: always()
         run: |
           set -euo pipefail
           bash scripts/test_recovery_storage_native.sh "$RUNNER_TEMP/recovery-storage"
