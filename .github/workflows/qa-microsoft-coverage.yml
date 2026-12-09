@@ -1,4 +1,4 @@
-name: 1.9 Microsoft XML coverage serialization qualification
+name: 1.9 Microsoft XML invalid generated-name qualification
 on:
   push:
     branches: ["qa/1.9-microsoft-coverage-xml"]
@@ -32,7 +32,80 @@ jobs:
           sudo apt-get install -y gdisk
           dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
           dotnet build VaultSync.sln --configuration Release --no-restore -p:UseSharedCompilation=false -m:1 -warnaserror
-      - name: Collect Microsoft XML excluding only AXAML source documents
+      - name: Inspect actual first-party assembly and portable PDB metadata
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/metadata-probe"
+          cat > "$RUNNER_TEMP/metadata-probe/probe.csproj" <<'XML'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <OutputType>Exe</OutputType>
+              <TargetFramework>net10.0</TargetFramework>
+              <ImplicitUsings>enable</ImplicitUsings>
+            </PropertyGroup>
+          </Project>
+          XML
+          cat > "$RUNNER_TEMP/metadata-probe/Program.cs" <<'CS'
+          using System.Reflection.Metadata;
+          using System.Reflection.Metadata.Ecma335;
+          using System.Reflection.PortableExecutable;
+          using System.Text.Json;
+          using System.Xml;
+          var rows = new List<object>();
+          foreach (string dll in args)
+          {
+              using var pe = new PEReader(File.OpenRead(dll));
+              var md = pe.GetMetadataReader();
+              string pdb = Path.ChangeExtension(dll, ".pdb");
+              using var provider = MetadataReaderProvider.FromPortablePdbStream(File.OpenRead(pdb));
+              var debug = provider.GetMetadataReader();
+              foreach (var t in md.TypeDefinitions)
+              {
+                  var type = md.GetTypeDefinition(t);
+                  string typeName = md.GetString(type.Name);
+                  string qualified = typeName;
+                  var parent = type.GetDeclaringType();
+                  while (!parent.IsNil)
+                  {
+                      var p = md.GetTypeDefinition(parent);
+                      qualified = md.GetString(p.Name) + "+" + qualified;
+                      parent = p.GetDeclaringType();
+                  }
+                  foreach (var m in type.GetMethods())
+                  {
+                      string name = md.GetString(md.GetMethodDefinition(m).Name);
+                      if (!qualified.Any(c => !XmlConvert.IsXmlChar(c)) && !name.Any(c => !XmlConvert.IsXmlChar(c)))
+                          continue;
+                      var info = debug.GetMethodDebugInformation(MetadataTokens.MethodDebugInformationHandle(MetadataTokens.GetRowNumber(m)));
+                      var docs = new HashSet<string>();
+                      if (!info.Document.IsNil)
+                          docs.Add(debug.GetString(debug.GetDocument(info.Document).Name));
+                      foreach (var point in info.GetSequencePoints())
+                          if (!point.Document.IsNil)
+                              docs.Add(debug.GetString(debug.GetDocument(point.Document).Name));
+                      rows.Add(new { module = Path.GetFileName(dll), type = qualified, method = name, documents = docs.Order().ToArray() });
+                  }
+              }
+          }
+          Console.WriteLine(JsonSerializer.Serialize(rows));
+          CS
+          mapfile -t dlls < <(find src -path '*/bin/Release/net10.0/VaultSync.*.dll' -type f | while IFS= read -r f; do
+            base="$(basename "$f" .dll)"
+            project="$(basename "$(dirname "$(dirname "$(dirname "$(dirname "$f")")")")")"
+            if [[ "$base" == "$project" && -f "${f%.dll}.pdb" ]]; then printf '%s\n' "$f"; fi
+          done)
+          test "${#dlls[@]}" -gt 0
+          dotnet run --project "$RUNNER_TEMP/metadata-probe/probe.csproj" -- "${dlls[@]}" > evidence/invalid-metadata.json
+          python3 - <<'PY'
+          import json
+          from collections import Counter
+          rows=json.load(open('evidence/invalid-metadata.json'))
+          assert rows, 'No invalid metadata discovered'
+          print(Counter(r['module'] for r in rows))
+          print('Invalid-name method count:',len(rows))
+          for r in rows[:4]: print(repr(r))
+          PY
+      - name: Collect Microsoft XML excluding methods with invalid generated names
         env:
           VAULTSYNC_REQUIRE_USB_STAGING_TESTS: "1"
         run: |
@@ -40,11 +113,11 @@ jobs:
           cat > evidence/coverage-settings.xml <<'XML'
           <Configuration>
             <CodeCoverage>
-              <Sources>
+              <Functions>
                 <Exclude>
-                  <Source>.*\.axaml$</Source>
+                  <Function>.*\x01.*</Function>
                 </Exclude>
-              </Sources>
+              </Functions>
             </CodeCoverage>
           </Configuration>
           XML
@@ -62,15 +135,18 @@ jobs:
       - name: Preserve existing native storage and admission coverage contracts
         run: |
           set -euo pipefail
-          bash scripts/test_recovery_storage_native.sh "$GITHUB_WORKSPACE/evidence/recovery-storage"
-          bash scripts/test_recovery_admission_native.sh "$GITHUB_WORKSPACE/evidence/recovery-admission"
+          bash scripts/test_recovery_storage_native.sh "$RUNNER_TEMP/recovery-storage"
+          bash scripts/test_recovery_admission_native.sh "$RUNNER_TEMP/recovery-admission"
           python3 scripts/validate_native_evidence_source.py "$(git rev-parse HEAD)"
-          python3 scripts/validate_sonar_coverage.py evidence/recovery-storage/coverage-native.xml
-          python3 scripts/validate_sonar_coverage.py evidence/recovery-admission/coverage-admission.xml
+          python3 scripts/validate_sonar_coverage.py "$RUNNER_TEMP/recovery-storage/coverage-native.xml"
+          python3 scripts/validate_sonar_coverage.py "$RUNNER_TEMP/recovery-admission/coverage-admission.xml"
       - name: Retain reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: microsoft-coverage-xml-diagnostic
-          path: evidence/
+          path: |
+            evidence/
+            ${{ runner.temp }}/recovery-storage/
+            ${{ runner.temp }}/recovery-admission/
           if-no-files-found: error
