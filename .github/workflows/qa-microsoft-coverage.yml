@@ -1,0 +1,76 @@
+name: 1.9 Microsoft XML coverage serialization qualification
+on:
+  push:
+    branches: ["qa/1.9-microsoft-coverage-xml"]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 8950b37423d4f6d8023a41312548d2a1010aa053
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.x"
+      - name: Restore exact source and build
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 8950b37423d4f6d8023a41312548d2a1010aa053
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/source.txt
+          dotnet tool install --global dotnet-coverage --version 18.9.0
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y gdisk
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build VaultSync.sln --configuration Release --no-restore -p:UseSharedCompilation=false -m:1 -warnaserror
+      - name: Collect Microsoft XML excluding only AXAML source documents
+        env:
+          VAULTSYNC_REQUIRE_USB_STAGING_TESTS: "1"
+        run: |
+          set -euo pipefail
+          cat > evidence/coverage-settings.xml <<'XML'
+          <Configuration>
+            <CodeCoverage>
+              <Sources>
+                <Exclude>
+                  <Source>.*\.axaml$</Source>
+                </Exclude>
+              </Sources>
+            </CodeCoverage>
+          </Configuration>
+          XML
+          dotnet-coverage collect --settings evidence/coverage-settings.xml -f xml -o evidence/coverage-main.xml "dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj --configuration Release --no-build --logger trx --results-directory evidence"
+          python3 scripts/validate_sonar_coverage.py evidence/coverage-main.xml
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          root=ET.parse('evidence/coverage-main.xml').getroot()
+          for module in root.findall('./modules/module'):
+              if module.get('name','').startswith('VaultSync.'):
+                  ranges=module.findall('./functions/function/ranges/range')
+                  print(module.get('name'), 'ranges', len(ranges), 'covered',sum(r.get('covered') in ('yes','partial') for r in ranges))
+          PY
+      - name: Preserve existing native storage and admission coverage contracts
+        run: |
+          set -euo pipefail
+          bash scripts/test_recovery_storage_native.sh "$GITHUB_WORKSPACE/evidence/recovery-storage"
+          bash scripts/test_recovery_admission_native.sh "$GITHUB_WORKSPACE/evidence/recovery-admission"
+          python3 scripts/validate_native_evidence_source.py "$(git rev-parse HEAD)"
+          python3 scripts/validate_sonar_coverage.py evidence/recovery-storage/coverage-native.xml
+          python3 scripts/validate_sonar_coverage.py evidence/recovery-admission/coverage-admission.xml
+      - name: Retain reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: microsoft-coverage-xml-diagnostic
+          path: evidence/
+          if-no-files-found: error
