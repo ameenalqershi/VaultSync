@@ -1,0 +1,203 @@
+name: 1.8.11 real AppImage shared profile continuity
+on:
+  push:
+    branches: ["qa/1.8.11-appimage-profile-continuity"]
+permissions:
+  contents: read
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 6e5486177878f341f748445da38a5cb95e33e419
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.404"
+      - name: Build actual unpublished AppImage and verify released predecessor
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 6e5486177878f341f748445da38a5cb95e33e419
+          mkdir -p evidence
+          qa_root=$(mktemp -d "$HOME/vaultsync-appimage-qa.XXXXXX")
+          echo "VS_IMAGE_QA=$qa_root" >> "$GITHUB_ENV"
+          export VS_IMAGE_QA="$qa_root"
+          python3 - <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0,'scripts')
+          from qualify_updater import download_base
+          download_base('1.8.10','VaultSync-1.8.10-linux-x64.AppImage',pathlib.Path(os.environ['VS_IMAGE_QA'])/'previous.AppImage')
+          PY
+          chmod +x "$qa_root/previous.AppImage"
+          publish=src/VaultSync.UI/bin/Release/net10.0/linux-x64/publish
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -p:VaultSyncReleaseChannel=stable -p:VaultSyncPackageKind=linux-multi-format -p:VaultSyncUpdateSource=github -p:VaultSyncOfficialBuild=false -p:VaultSyncSignatureStatus=unsigned -p:SourceRevisionId=6e5486177878f341f748445da38a5cb95e33e419
+          bash scripts/build_linux_release.sh 1.8.11 x64 "$publish"
+          cp dist/linux/VaultSync-1.8.11-linux-x64.AppImage "$qa_root/candidate.AppImage"
+          chmod +x "$qa_root/candidate.AppImage"
+          sha256sum "$qa_root/"*.AppImage | tee evidence/packages.sha256
+      - name: Test production installation helper with real package bytes
+        run: |
+          set -euo pipefail
+          cat > tests/VaultSync.Core.Tests/RealAppImageQaTests.cs <<'CS'
+          using System;
+          using System.IO;
+          using System.Security.Cryptography;
+          using VaultSync.UI.Services;
+          using Xunit;
+
+          namespace VaultSync.Core.Tests;
+
+          public sealed class RealAppImageQaTests
+          {
+              [Fact]
+              public void UpgradeRealImageAndPersistentLauncher()
+              {
+                  if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+                  string root = Environment.GetEnvironmentVariable("VS_IMAGE_QA") ?? throw new InvalidOperationException();
+                  string old = Path.Combine(root, "previous.AppImage");
+                  string candidate = Path.Combine(root, "candidate.AppImage");
+                  string home = Directory.CreateDirectory(Path.Combine(root, "isolated home")).FullName;
+                  string data = Directory.CreateDirectory(Path.Combine(home, "data")).FullName;
+                  string current = Path.Combine(home, "existing.AppImage");
+                  File.Copy(old, current);
+                  string sentinel = Path.Combine(home, "sentinel.txt");
+                  File.WriteAllText(sentinel, "preserve user data");
+                  string oldHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(old)));
+                  string hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(candidate)));
+                  long size = new FileInfo(candidate).Length;
+                  Assert.NotEqual(oldHash, hash);
+                  Assert.Throws<InvalidDataException>(() => { if (OperatingSystem.IsLinux()) LinuxAppImageInstallation.Install(candidate, size, oldHash, current, data, home); });
+                  Assert.Equal(oldHash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
+                  Assert.Equal(current, LinuxAppImageInstallation.Install(candidate, size, hash, current, data, home));
+                  Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(current))));
+                  string installed = LinuxAppImageInstallation.Install(candidate, size, hash, null, data, home);
+                  Assert.Equal(hash, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(installed))));
+                  Assert.True(File.GetUnixFileMode(installed).HasFlag(UnixFileMode.UserExecute));
+                  Assert.Contains($"Exec=\"{installed}\" %U", File.ReadAllText(Path.Combine(data,"applications","io.github.atachelicopter.vaultsync.desktop")));
+                  Assert.Equal("preserve user data", File.ReadAllText(sentinel));
+                  File.WriteAllText(Path.Combine(root,"installed-path.txt"),installed);
+              }
+          }
+          CS
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1 --filter FullyQualifiedName~RealAppImageQaTests --logger "trx;LogFileName=real-image.trx" --results-directory "$PWD/evidence"
+      - name: Validate real predecessor and replacement with one nonempty profile
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update
+          sudo -n apt-get install -y xvfb xauth dbus-x11
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib, shutil, signal, sqlite3, subprocess, time, uuid
+          root=pathlib.Path(os.environ['VS_IMAGE_QA']).resolve()
+          evidence=pathlib.Path('evidence').resolve()
+          old=root/'previous.AppImage'
+          # The previous test replaced this exact path via the production helper.
+          updated=root/'isolated home'/'existing.AppImage'
+          candidate=root/'candidate.AppImage'
+          assert hashlib.sha256(updated.read_bytes()).digest()==hashlib.sha256(candidate.read_bytes()).digest()
+          profile=root/'shared-profile'
+          for folder in ('data','config','cache','runtime','home','source','backup/qa-project/2026-12-01'):
+              (profile/folder).mkdir(parents=True,mode=0o700)
+          db=profile/'vaultsync.db'
+          settings=profile/'appsettings.json'
+          config={'DbPath':str(db),'ProjectsRoot':'','ResumeLastSession':False,'AutoOpenLastProject':False,
+                  'Backups':{'EnableAutoBackups':False,'EnableMetadataSync':False,'AutoImportMetadata':False,
+                             'BackupRoot':str(profile/'backup'),'Location':str(profile/'backup'),'IntervalMinutes':47},
+                  'Appearance':{'Theme':'Dark','CompactLayout':True},
+                  'Advanced':{'CheckUpdates':False,'HasSeenOnboarding':True,'Language':'en','CrashReportAssistanceEnabled':False},
+                  'Behavior':{'LaunchOnLogin':False}}
+          settings.write_text(json.dumps(config))
+          settings.chmod(0o600)
+          env=dict(os.environ,HOME=str(profile/'home'),VAULTSYNC_CONFIG_DIR=str(profile),XDG_DATA_HOME=str(profile/'data'),XDG_CONFIG_HOME=str(profile/'config'),XDG_CACHE_HOME=str(profile/'cache'),XDG_RUNTIME_DIR=str(profile/'runtime'),XDG_SESSION_TYPE='x11')
+          for name in ('WAYLAND_DISPLAY','DBUS_SESSION_BUS_ADDRESS','GH_TOKEN','GITHUB_TOKEN'):
+              env.pop(name,None)
+          def launch(stage,image,expect_index):
+              extract=root/('extract-'+stage)
+              extract.mkdir()
+              with (evidence/(stage+'-extract.log')).open('wb') as out:
+                  subprocess.run([str(image),'--appimage-extract'],cwd=extract,env=env,stdout=out,stderr=subprocess.STDOUT,check=True,timeout=120)
+              appdir=extract/'squashfs-root'
+              assert (appdir/'AppRun').is_file()
+              launch_env=dict(env,APPIMAGE=str(image),APPDIR=str(appdir))
+              logs_before={str(x):x.stat().st_size for x in (profile/'data').rglob('session-*.log')}
+              with (evidence/(stage+'-stdout.log')).open('wb') as out:
+                  p=subprocess.Popen(['xvfb-run','-a','dbus-run-session','--',str(appdir/'AppRun')],env=launch_env,stdout=out,stderr=subprocess.STDOUT,start_new_session=True,cwd=profile)
+                  try:
+                      ready=False
+                      deadline=time.monotonic()+35
+                      while time.monotonic()<deadline and p.poll() is None:
+                          logs=[]
+                          for path in (profile/'data').rglob('session-*.log'):
+                              with path.open('rb') as f:
+                                  f.seek(logs_before.get(str(path),0))
+                                  logs.append(f.read().decode(errors='replace'))
+                          observed='\n'.join(logs)
+                          if 'MainWindow opened' in observed and 'startup-complete' in observed and expect_index in observed:
+                              ready=True
+                              break
+                          time.sleep(1)
+                      (evidence/(stage+'-application.log')).write_text(observed if 'observed' in locals() else '')
+                      assert ready, f'{stage}: real application did not report expected startup/index: {expect_index}'
+                  finally:
+                      try: os.killpg(p.pid,signal.SIGTERM)
+                      except ProcessLookupError: pass
+                      p.wait(timeout=30)
+          launch('released-initialize',old,'projects=0, snapshots=0, backups=0')
+          assert db.is_file(), 'released UI did not initialize database'
+          source=profile/'source'/'document.bin'
+          backup=profile/'backup'/'qa-project'/'2026-12-01'/'document.bin'
+          source.write_bytes(b'VaultSync QA isolated stored generation')
+          backup.write_bytes(source.read_bytes())
+          digest=hashlib.sha256(source.read_bytes()).hexdigest().upper()
+          stamp='2026-12-01T12:00:00.0000000Z'
+          # Only populate the schema that the actual released binary initialized.
+          # No schema fabrication or product source modification.
+          with sqlite3.connect(db) as c:
+              c.execute('PRAGMA foreign_keys=ON')
+              c.execute('INSERT INTO projects(id,external_id,name,root_path,preset,created_utc) VALUES(?,?,?,?,?,?)',(901,str(uuid.uuid4()),'QA Project',str(source.parent),'custom',stamp))
+              c.execute('INSERT INTO snapshots(id,external_id,project_id,created_utc,file_count,total_bytes) VALUES(?,?,?,?,?,?)',(902,str(uuid.uuid4()),901,stamp,1,source.stat().st_size))
+              c.execute('INSERT INTO files(id,snapshot_id,rel_path,size,mtime_utc,hash_sha256) VALUES(?,?,?,?,?,?)',(903,902,source.name,source.stat().st_size,stamp,digest))
+              c.execute('INSERT INTO backups(id,external_id,project_id,snapshot_id,created_utc,type,total_bytes,path,destination_path) VALUES(?,?,?,?,?,?,?,?,?)',(904,str(uuid.uuid4()),901,902,stamp,'manual',source.stat().st_size,str(backup.parent),str(profile/'backup')))
+          queries={
+              'project':'SELECT id,external_id,name,root_path,preset FROM projects WHERE id=901',
+              'snapshot':'SELECT id,external_id,project_id,file_count,total_bytes FROM snapshots WHERE id=902',
+              'file':'SELECT id,snapshot_id,rel_path,size,hash_sha256 FROM files WHERE id=903',
+              'backup':'SELECT id,external_id,project_id,snapshot_id,total_bytes,path,destination_path FROM backups WHERE id=904'}
+          settings_paths=[('DbPath',),('Backups','EnableAutoBackups'),('Backups','EnableMetadataSync'),('Backups','IntervalMinutes'),('Appearance','Theme'),('Appearance','CompactLayout'),('Advanced','CheckUpdates'),('Behavior','LaunchOnLogin')]
+          def read_profile():
+              with sqlite3.connect(db) as c:
+                  assert c.execute('PRAGMA integrity_check').fetchall()==[('ok',)]
+                  assert not c.execute('PRAGMA foreign_key_check').fetchall()
+                  rows={k:c.execute(v).fetchall() for k,v in queries.items()}
+                  assert all(len(v)==1 for v in rows.values())
+              cfg=json.loads(settings.read_text())
+              selected={}
+              for path in settings_paths:
+                  val=cfg
+                  for key in path: val=val[key]
+                  selected['.'.join(path)]=val
+              for path in (source,backup):
+                  assert hashlib.sha256(path.read_bytes()).hexdigest().upper()==digest
+              return {'rows':rows,'settings':selected,'source_and_backup_sha256':digest}
+          seeded=read_profile()
+          launch('released-nonempty',old,'projects=1, snapshots=1, backups=1')
+          before=read_profile()
+          assert before==seeded,'released UI changed fixture invariant before upgrade'
+          launch('updated-nonempty',updated,'projects=1, snapshots=1, backups=1')
+          after=read_profile()
+          assert before==after,'updated UI changed fixture invariant'
+          (evidence/'profile-continuity.json').write_text(json.dumps({'source_commit':'6e5486177878f341f748445da38a5cb95e33e419','previous':'1.8.10','target':'1.8.11','rows_preserved':list(queries),'settings_preserved':list(before['settings']),'sqlite_integrity':'ok','foreign_keys':'ok','content_sha256':digest,'same_profile':True,'startup_index_counts':[1,1,1],'scope':'released UI initialized SQLite schema; synthetic rows inserted in disposable profile; both real extracted AppImages opened main window and completed startup with same profile; production helper replacement tested separately; not a physical login, real-user database, FUSE or interactive update UI'},indent=2))
+          print((evidence/'profile-continuity.json').read_text())
+          PY
+      - name: Retain evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: stable-appimage-profile-continuity
+          path: evidence/
+          if-no-files-found: error
