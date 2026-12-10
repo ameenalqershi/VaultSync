@@ -1,0 +1,101 @@
+name: VS-20 archive staging hardening qualification
+on:
+  push:
+    branches: ["qa/vs20-exact-7e1f7017-20261211"]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ameenalqershi/VaultSync
+          ref: 91350a7c3e45eeea1fc7e4140c9c6ef76056abaf
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify source and architecture
+        env:
+          EXPECTED_SHA: 91350a7c3e45eeea1fc7e4140c9c6ef76056abaf
+          RUNNER_LABEL: ${{ matrix.os }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_SHA) { throw 'Wrong source revision' }
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          if ($env:RUNNER_LABEL -eq 'macos-15' -and $arch -ne 'Arm64') { throw "Expected Apple Silicon; got $arch" }
+          if ($env:RUNNER_LABEL -eq 'macos-15-intel' -and $arch -ne 'X64') { throw "Expected Intel; got $arch" }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          "source=$env:EXPECTED_SHA architecture=$arch" | Set-Content evidence/source.txt
+      - name: Build with warnings as errors
+        run: |
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+          exit $LASTEXITCODE
+      - name: Focused lifecycle cases
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~BackupLifecycleFaultTests&FullyQualifiedName!~ArchiveStagingLinuxLab' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+          exit $LASTEXITCODE
+      - name: Real bounded staging exhaustion
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount_dir="$(mktemp -d "${RUNNER_TEMP}/vs20-tmpfs.XXXXXX")"
+          cleanup() { sudo umount "$mount_dir"; rmdir "$mount_dir"; }
+          sudo mount -t tmpfs -o "size=8m,mode=0700,uid=$(id -u),gid=$(id -g),nodev,nosuid,noexec" tmpfs "$mount_dir"
+          trap cleanup EXIT
+          test "$(findmnt -n -o FSTYPE --target "$mount_dir")" = tmpfs
+          test "$(findmnt -n -o TARGET --target "$mount_dir")" = "$mount_dir"
+          VAULTSYNC_QA_STAGING_TMPFS="$mount_dir" LC_ALL=C dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ArchiveStagingLinuxLab_RealVolumeExhaustion' --logger 'trx;LogFileName=quota.trx' --results-directory "$PWD/evidence"
+      - name: Abrupt process death and independent subsequent backup
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export VAULTSYNC_QA_STAGING_CRASH_ROOT="$(mktemp -d "${RUNNER_TEMP}/vs20-crash.XXXXXX")"
+          child=""
+          cleanup() {
+            if [[ -n "$child" ]]; then kill -KILL -- "-$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+            rm -rf -- "$VAULTSYNC_QA_STAGING_CRASH_ROOT"
+          }
+          trap cleanup EXIT
+          setsid dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ArchiveStagingLinuxLab_CrashChildPauses' > evidence/crash-child.log 2>&1 &
+          child=$!
+          for i in $(seq 1 45); do
+            [[ -s "$VAULTSYNC_QA_STAGING_CRASH_ROOT/ready" ]] && break
+            kill -0 "$child" 2>/dev/null || { cat evidence/crash-child.log; exit 1; }
+            sleep 1
+          done
+          test -s "$VAULTSYNC_QA_STAGING_CRASH_ROOT/ready"
+          test "$(ps -o pgid= -p "$child" | tr -d ' ')" = "$child"
+          kill -KILL -- "-$child"
+          set +e
+          wait "$child"
+          status=$?
+          set -e
+          test "$status" -eq 137
+          child=""
+          printf 'Owned test process group killed: status=%s\n' "$status" > evidence/crash-receipt.txt
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ArchiveStagingLinuxLab_PostCrashBackup' --logger 'trx;LogFileName=post-crash.trx' --results-directory "$PWD/evidence"
+      - name: Full Core suite (native lab cases executed separately on Linux)
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName!~ArchiveStagingLinuxLab' --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+          exit $LASTEXITCODE
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vs20-staging-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: error
