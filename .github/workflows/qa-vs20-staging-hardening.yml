@@ -19,14 +19,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: ameenalqershi/VaultSync
-          ref: 91350a7c3e45eeea1fc7e4140c9c6ef76056abaf
+          ref: 9c6288b2676695e1d95884146978d7a9fe474bb5
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
         with:
           dotnet-version: "10.0.405"
       - name: Verify source and architecture
         env:
-          EXPECTED_SHA: 91350a7c3e45eeea1fc7e4140c9c6ef76056abaf
+          EXPECTED_SHA: 9c6288b2676695e1d95884146978d7a9fe474bb5
           RUNNER_LABEL: ${{ matrix.os }}
         run: |
           $ErrorActionPreference = 'Stop'
