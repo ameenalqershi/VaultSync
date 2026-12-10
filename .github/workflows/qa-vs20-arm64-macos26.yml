@@ -1,0 +1,60 @@
+name: VS-20 dedicated Apple Silicon qualification
+on:
+  push:
+    branches: ["qa/vs20-arm64-macos26-20261211"]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: macos-26
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ameenalqershi/VaultSync
+          ref: 9c6288b2676695e1d95884146978d7a9fe474bb5
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify source and architecture
+        env:
+          EXPECTED_SHA: 9c6288b2676695e1d95884146978d7a9fe474bb5
+          RUNNER_LABEL: macos-26
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_SHA) { throw 'Wrong source revision' }
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          if ($arch -ne 'Arm64' -or (uname -m) -ne 'arm64') { throw "Expected native Apple Silicon; got $arch" }
+          $sdkInfo = dotnet --info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (($sdkInfo -join "`n") -notmatch '(?m)^\s*Architecture:\s*arm64\s*$') { throw 'Expected native ARM64 .NET host' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Unexpected .NET SDK version' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          "source=$env:EXPECTED_SHA architecture=$arch runner=$env:RUNNER_LABEL" | Set-Content evidence/source.txt
+          sw_vers | Set-Content evidence/os.txt
+          $sdkInfo | Set-Content evidence/dotnet-info.txt
+      - name: Build with warnings as errors
+        run: |
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+          exit $LASTEXITCODE
+      - name: Focused lifecycle cases
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~BackupLifecycleFaultTests&FullyQualifiedName!~ArchiveStagingLinuxLab' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+          exit $LASTEXITCODE
+      - name: Full Core suite (native lab cases executed separately on Linux)
+        run: |
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName!~ArchiveStagingLinuxLab' --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+          exit $LASTEXITCODE
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: vs20-staging-macos26-arm64
+          path: evidence/
+          if-no-files-found: error
