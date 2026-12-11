@@ -1,0 +1,74 @@
+name: BUG-19012 packaged Linux window qualification
+on:
+  push:
+    branches: ["qa/bug19012-startup-a90a6d3-20261211"]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a90a6d3b987fcfd3fdc08ec3f4b53637d62f88d3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Exact source and Python tool regressions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a90a6d3b987fcfd3fdc08ec3f4b53637d62f88d3
+          mkdir evidence
+          git rev-parse HEAD > evidence/source.txt
+          env GITHUB_REPOSITORY=ATAC-Helicopter/VaultSync python3 -m unittest discover -s tests/scripts -p 'test_*.py' 2>&1 | tee evidence/scripts-tests.log
+          python3 scripts/changelog.py check
+          python3 scripts/release_family.py
+          python3 scripts/public_release_metadata.py check
+      - name: Build self-contained Linux payload and disk worker
+        run: |
+          set -euo pipefail
+          dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f net10.0 -r linux-x64 --self-contained true -warnaserror -p:NuGetAudit=true -p:NuGetAuditMode=all -p:VaultSyncReleaseChannel=development -p:VaultSyncPackageKind=linux-multi-format -p:VaultSyncUpdateSource=github -p:SourceRevisionId="$(git rev-parse HEAD)"
+          dotnet publish src/VaultSync.DiskWorker/VaultSync.DiskWorker.csproj -c Release -r linux-x64 --self-contained true -warnaserror -p:NuGetAudit=true -p:NuGetAuditMode=all -o artifacts/disk-worker/linux-x64 -p:VaultSyncReleaseChannel=development -p:VaultSyncPackageKind=linux-multi-format -p:VaultSyncUpdateSource=github -p:SourceRevisionId="$(git rev-parse HEAD)"
+          python3 scripts/stage_disk_worker.py --worker-dir artifacts/disk-worker/linux-x64 --app-dir src/VaultSync.UI/bin/Release/net10.0/linux-x64/publish --source-commit "$(git rev-parse HEAD)"
+          bash scripts/build_linux_release.sh 1.9.0-beta.3 x64 src/VaultSync.UI/bin/Release/net10.0/linux-x64/publish
+          sha256sum dist/linux/* > evidence/packages.sha256
+      - name: Verify packaged windows on dedicated displays
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update
+          sudo -n apt-get install -y xvfb xdotool xauth libice6 libsm6 libfontconfig1 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1
+          root="$(mktemp -d)"
+          mkdir "$root/tar"
+          image="$(realpath dist/linux/VaultSync-1.9.0-beta.3-linux-x64.AppImage)"
+          tar -xf dist/linux/VaultSync-1.9.0-beta.3-linux-x64.tar.gz -C "$root/tar"
+          sudo -n apt-get install -y "$(realpath dist/linux/VaultSync-1.9.0-beta.3-linux-x64.deb)" 2>&1 | tee evidence/deb-install.log
+          dpkg-query -W vaultsync > evidence/deb-installed-version.txt
+          mkdir -p "$root/profile-tar"/{config,data,cache,home}
+          env HOME="$root/profile-tar/home" XDG_DATA_HOME="$root/profile-tar/data" bash "$root/tar/install.sh" 2>&1 | tee evidence/tar-install.log
+          # A living process without a window must actually fail, not only in mocks.
+          printf '#!/bin/sh\nexec sleep 30\n' > "$root/no-window"
+          chmod +x "$root/no-window"
+          set +e
+          env VAULTSYNC_CONFIG_DIR="$root/negative-profile" xvfb-run -a python3 scripts/qualify_linux_startup.py "$root/no-window" --timeout 3 > evidence/negative-window.log 2>&1
+          status=$?
+          set -e
+          test "$status" -ne 0
+          grep -F "did not present an owned visible main window" evidence/negative-window.log
+          for format in appimage tar deb; do
+            case "$format" in
+              appimage) executable="$image";;
+              tar) executable="$root/profile-tar/home/.local/bin/vaultsync";;
+              deb) executable="/opt/vaultsync/VaultSync.UI";;
+            esac
+            mkdir -p "$root/profile-$format"/{config,data,cache,home}
+            for attempt in first restart; do
+              env APPIMAGE_EXTRACT_AND_RUN=1 HOME="$root/profile-$format/home" XDG_CONFIG_HOME="$root/profile-$format/config" XDG_DATA_HOME="$root/profile-$format/data" XDG_CACHE_HOME="$root/profile-$format/cache" VAULTSYNC_CONFIG_DIR="$root/profile-$format/config/vaultsync" LANG=C.UTF-8 xvfb-run -a python3 scripts/qualify_linux_startup.py "$executable" --evidence "evidence/$format-$attempt.json" 2>&1 | tee "evidence/$format-$attempt.log"
+            done
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: linux-package-startup-evidence
+          path: evidence/
