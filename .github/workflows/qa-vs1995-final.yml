@@ -1,0 +1,93 @@
+name: VS-1995 expanded identity and application qualification
+on:
+  push:
+    branches: ["qa/vs1995-final-3e23f8a-20261211"]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cd06eb9ab08ca759a7fd8b8feec343dc59e7c1f2
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Confirm exact baseline with regression tests only
+        run: |
+          test "$(git rev-parse HEAD)" = cd06eb9ab08ca759a7fd8b8feec343dc59e7c1f2
+          test "$(dotnet --version)" = 10.0.405
+          mkdir evidence
+          git rev-parse HEAD > evidence/source.txt
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Require precise baseline regression failures
+        run: |
+          set +e
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~LinuxHiddenPathDoesNotHideCaseDistinctImportedSource|FullyQualifiedName~SelectionRestorePrefersExactRegisteredName|FullyQualifiedName~DelayedHistoryForCaseDistinctNameCannotPopulateAnotherProject' --logger 'trx;LogFileName=baseline.trx' --results-directory "$PWD/evidence"
+          result=$?
+          set -e
+          test "$result" = 1
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root=ET.parse('evidence/baseline.trx').getroot()
+          results=[x for x in root.iter() if x.tag.endswith('}UnitTestResult')]
+          assert len(results)==3, [(x.get('testName'),x.get('outcome')) for x in results]
+          assert all(x.get('outcome')=='Failed' for x in results)
+          for name in ('LinuxHiddenPathDoesNotHideCaseDistinctImportedSource','SelectionRestorePrefersExactRegisteredName','DelayedHistoryForCaseDistinctNameCannotPopulateAnotherProject'):
+              assert any(name in x.get('testName','') for x in results)
+          assert all('Assert.' in ''.join(x.itertext()) for x in results)
+          print('Confirmed three visibility and selection regression assertions on Linux')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: baseline-origin
+          path: evidence/
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 3e23f8a6a839e3e15cb18e8d2ff4ca3334bf14ce
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact candidate and strict build
+        run: |
+          if ((git rev-parse HEAD) -ne '3e23f8a6a839e3e15cb18e8d2ff4ca3334bf14ce') { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            foreach ($project in @('src/VaultSync.UI/VaultSync.UI.csproj','src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj','src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj','tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj')) {
+              dotnet build $project --framework net10.0 -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Focused import and synchronization regressions
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ImportedProjectPresentationTests|FullyQualifiedName~AutomaticMetadataImportTests|FullyQualifiedName~MetadataSyncTests|FullyQualifiedName~ProjectsWorkflowTests|FullyQualifiedName~ProjectPresetSelectionTests' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+      - name: Full Core regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: candidate-origin-${{ matrix.os }}
+          path: evidence/
