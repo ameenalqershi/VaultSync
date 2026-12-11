@@ -1,4 +1,4 @@
-name: Four issue acceptance: native views and hash reference regression
+name: "Four issue acceptance: native views and hash reference regression"
 on:
   push:
     branches: ["qa/four-issue-acceptance-f7bacf5-20261211"]
