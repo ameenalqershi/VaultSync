@@ -1,0 +1,85 @@
+name: VS-1998 consent lifecycle baseline and candidate
+on:
+  push:
+    branches: ["qa/vs1998-consent-15523ac-20261211"]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 46d59d9aa6d59d922d11d9f3f229c3061a3ab536
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Confirm exact baseline with regression tests only
+        run: |
+          test "$(git rev-parse HEAD)" = 46d59d9aa6d59d922d11d9f3f229c3061a3ab536
+          test "$(dotnet --version)" = 10.0.405
+          mkdir evidence
+          git rev-parse HEAD > evidence/source.txt
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+      - name: Require precise baseline regression failures
+        run: |
+          set +e
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~RevokedRequestCannotBackOffNewConsentSession' --logger 'trx;LogFileName=baseline.trx' --results-directory "$PWD/evidence"
+          result=$?
+          set -e
+          test "$result" = 1
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root=ET.parse('evidence/baseline.trx').getroot()
+          results=[x for x in root.iter() if x.tag.endswith('}UnitTestResult')]
+          assert len(results)==4, [(x.get('testName'),x.get('outcome')) for x in results]
+          assert all(x.get('outcome')=='Failed' for x in results)
+          assert all('RevokedRequestCannotBackOffNewConsentSession' in x.get('testName','') for x in results)
+          assert all('Assert.Equal' in ''.join(x.itertext()) for x in results)
+          print('Confirmed four stale-consent delivery regression assertions')
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: baseline-consent
+          path: evidence/
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 15523ac4850034c08677f3980a8ade0ebbfd974a
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact candidate and strict build
+        run: |
+          if ((git rev-parse HEAD) -ne '15523ac4850034c08677f3980a8ade0ebbfd974a') { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet restore tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet build tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+          exit $LASTEXITCODE
+      - name: Focused privacy and diagnostic lifecycle regressions
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ProductDiagnosticReporterTests|FullyQualifiedName~ProductDiagnosticsBetaTests|FullyQualifiedName~ProductDiagnosticsFacadeTests' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+      - name: Full Core regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: candidate-consent-${{ matrix.os }}
+          path: evidence/
