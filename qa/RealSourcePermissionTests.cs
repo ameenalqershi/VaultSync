@@ -13,7 +13,7 @@ public sealed class RealSourcePermissionTests
     [Fact]
     public async Task RealUnixReadDenialDoesNotPublishReferenceAndRestoredAccessPermitsHashing()
     {
-        Assert.True(OperatingSystem.IsLinux(), "This qualification requires Linux.");
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException("This qualification requires Linux.");
         using var root = new TempDirectory();
         string source = Directory.CreateDirectory(Path.Combine(root.Path, "source")).FullName;
         string file = Path.Combine(source, "generation.bin");
