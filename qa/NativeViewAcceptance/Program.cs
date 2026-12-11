@@ -74,21 +74,26 @@ static class Acceptance
                     {
                         ThemeManager.ApplyCompactLayout(compact);
                         vm.ProjectFolders.Single(x => x.Id == group.Id).IsExpanded = true;
-                        vm.SelectedProject = vm.Projects.Single(x => x.ProjectId == remoteId);
                         await Settle();
-                        var remote = vm.SelectedProject!;
-                        var card = view.FindControl<ListBox>("ProjectList")!;
-                        var details = view.FindControl<Border>("ProjectDetailsCard")!;
+                        var card = view.GetVisualDescendants().OfType<ListBox>().Single(x => x.Name == "ProjectList");
+                        var details = view.GetVisualDescendants().OfType<Border>().Single(x => x.Name == "ProjectDetailsCard");
+                        var remote = vm.Projects.Single(x => x.ProjectId == remoteId);
+                        card.SelectedItem = remote;
+                        await Settle();
+                        Require(ReferenceEquals(vm.SelectedProject, remote), "remote card selection lost");
                         Require(remote.IsImported && !remote.IsLocalSourceAvailable, "remote origin/source lost");
                         Require(VisibleTexts(card, remote).Count(t => t == remote.ImportLabel) == 1, "remote card badge missing/duplicated");
                         Require(VisibleTexts(details, remote).Contains(remote.ImportDescription), "remote detail explanation missing");
                         Require(!vm.OpenFolderCommand.CanExecute(null) && !vm.TakeSnapshotCommand.CanExecute(null), "unavailable-source actions enabled");
-                        Require(VisibleTexts(card, vm.Projects.Single(x => x.ProjectId == localId)).All(t => t != remote.ImportLabel), "local card falsely labelled imported");
+                        var localTexts = VisibleTexts(card, vm.Projects.Single(x => x.ProjectId == localId));
+                        Require(localTexts.Contains("Local acceptance") && localTexts.All(t => t != remote.ImportLabel), "local card missing or falsely labelled imported");
                         var grouped = vm.Projects.Single(x => x.ProjectId == groupId);
                         Require(VisibleTexts(view, grouped).Count(t => t == grouped.ImportLabel) == 1, "grouped compact row missing/duplicated origin");
                         await Save(window, evidence, $"projects-{lang}-{compact}-missing");
-                        vm.SelectedProject = grouped;
+                        var groupList = view.GetVisualDescendants().OfType<ListBox>().Single(x => x.ItemsSource == vm.ProjectFolders.Single(f => f.Id == group.Id).Projects);
+                        groupList.SelectedItem = grouped;
                         await Settle();
+                        Require(ReferenceEquals(vm.SelectedProject, grouped), "grouped row selection lost");
                         Require(grouped.IsImported && grouped.IsLocalSourceAvailable, "restored origin/source lost");
                         Require(VisibleTexts(details, grouped).Contains(grouped.ImportDescription), "restored detail explanation missing");
                         Require(vm.OpenFolderCommand.CanExecute(null) && vm.TakeSnapshotCommand.CanExecute(null), "restored actions unavailable");
@@ -128,7 +133,12 @@ static class Acceptance
                 File.WriteAllText(Path.Combine(evidence,"native-view-results.json"), JsonSerializer.Serialize(Results,new JsonSerializerOptions{WriteIndented=true}));
                 status=0;
             }
-            catch(Exception ex) { Console.Error.WriteLine(ex); }
+            catch(Exception ex) {
+                Console.Error.WriteLine(ex);
+                if (window is not null) {
+                    try { await Save(window, evidence, "failure"); } catch(Exception captureError) { Console.Error.WriteLine(captureError); }
+                }
+            }
             finally { window?.Close(); done.Cancel(); }
         });
         Dispatcher.UIThread.MainLoop(done.Token);
