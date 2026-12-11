@@ -1,0 +1,77 @@
+name: Four issue acceptance: native views and hash reference regression
+on:
+  push:
+    branches: ["qa/four-issue-acceptance-f7bacf5-20261211"]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: f7bacf541a3f684f94e0a333bb9ac7fbf9e5af25
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact candidate and strict build
+        run: |
+          if ((git rev-parse HEAD) -ne 'f7bacf541a3f684f94e0a333bb9ac7fbf9e5af25') { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            foreach ($project in @('src/VaultSync.UI/VaultSync.UI.csproj','src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj','src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj','tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj')) {
+              dotnet build $project --framework net10.0 -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Focused Guide and localization regressions
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~GuideResponsiveLayoutTests|FullyQualifiedName~ImportedProjectPresentationTests|FullyQualifiedName~AutomaticMetadataImportTests|FullyQualifiedName~PostCopyHashTimingQaTests|FullyQualifiedName~DeferredSnapshotReferenceFreshnessTests|FullyQualifiedName~VerifyServiceTests' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+      - name: Full Core regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+      - name: Verify native architecture
+        run: |
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $arch | Set-Content evidence/architecture.txt
+          if ('${{ matrix.os }}' -eq 'macos-15' -and $arch -ne 'Arm64') { throw "Expected Apple Silicon: $arch" }
+      - name: Retrieve QA harness
+        if: runner.os == 'Linux'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: acceptance-harness
+          persist-credentials: false
+      - name: Native X11 realized view acceptance
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo -n apt-get update
+          sudo -n apt-get install -y xvfb xauth libice6 libsm6 libfontconfig1 libx11-6 libxext6 libxrender1 libxrandr2 libxi6 libxcursor1
+          mkdir -p qa
+          cp -r acceptance-harness/qa/NativeViewAcceptance qa/
+          dotnet build qa/NativeViewAcceptance/NativeViewAcceptance.csproj -c Release -warnaserror -p:NuGetAudit=true -p:NuGetAuditMode=all
+          profile="$(mktemp -d)"
+          mkdir -p "$profile/home" "$profile/config" "$profile/data" "$profile/cache"
+          env HOME="$profile/home" XDG_CONFIG_HOME="$profile/config" XDG_DATA_HOME="$profile/data" XDG_CACHE_HOME="$profile/cache" LANG=C.UTF-8 timeout 180 xvfb-run -a -s "-screen 0 1600x1000x24" dotnet qa/NativeViewAcceptance/bin/Release/net10.0/NativeViewAcceptance.dll "$profile/fixture" "$PWD/evidence/native"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: four-acceptance-${{ matrix.os }}
+          path: evidence/
