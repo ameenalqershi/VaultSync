@@ -1,0 +1,88 @@
+name: VS-1997 strict runtime metadata and publish qualification
+on:
+  push:
+    branches: ["qa/vs1997-runtime-0c12e6b-20261211"]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0c12e6b3a035c47810a9412e7e9d24b7c4d980fe
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact candidate and strict build
+        run: |
+          if ((git rev-parse HEAD) -ne '0c12e6b3a035c47810a9412e7e9d24b7c4d980fe') { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            foreach ($project in @('src/VaultSync.UI/VaultSync.UI.csproj','src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj','src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj','tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj')) {
+              dotnet build $project --framework net10.0 -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Runtime audit tooling regressions
+        run: |
+          $python = if ($env:RUNNER_OS -eq 'Windows') { 'python' } else { 'python3' }
+          & $python -m unittest discover -s tests/scripts -p 'test_runtime_pack_audit.py'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_OS -eq 'Linux') {
+            $env:GITHUB_REPOSITORY = 'ATAC-Helicopter/VaultSync'
+            & $python -m unittest discover -s tests/scripts -p 'test_*.py'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Publish and audit actual self-contained outputs
+        run: |
+          $python = if ($env:RUNNER_OS -eq 'Windows') { 'python' } else { 'python3' }
+          $rids = switch ($env:RUNNER_OS) {
+            'Windows' { @('win-x64') }
+            'Linux' { @('linux-x64','linux-arm64') }
+            'macOS' { @('osx-x64','osx-arm64') }
+          }
+          foreach ($rid in $rids) {
+            $tfm = if ($rid -eq 'win-x64') { 'net10.0-windows10.0.19041.0' } else { 'net10.0' }
+            $dir = Join-Path $env:RUNNER_TEMP "runtime-ui-$rid"
+            dotnet publish src/VaultSync.UI/VaultSync.UI.csproj -c Release -f $tfm -r $rid --self-contained true -o $dir -warnaserror -p:NuGetAudit=true -p:NuGetAuditMode=all -p:VaultSyncOfficialBuild=false
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $config = Join-Path $dir 'VaultSync.UI.runtimeconfig.json'
+            & $python scripts/runtime_pack_audit.py --runtimeconfig $config
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item $config "evidence/UI-$rid.runtimeconfig.json"
+          }
+          if ($env:RUNNER_OS -eq 'Linux') {
+            foreach ($role in @('DiskWorker','RecoveryHost','RecoveryController')) {
+              $dir = Join-Path $env:RUNNER_TEMP "runtime-$role"
+              dotnet publish "src/VaultSync.$role/VaultSync.$role.csproj" -c Release -r linux-x64 --self-contained true -o $dir -warnaserror -p:NuGetAudit=true -p:NuGetAuditMode=all -p:VaultSyncOfficialBuild=false
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $config = Join-Path $dir "VaultSync.$role.runtimeconfig.json"
+              & $python scripts/runtime_pack_audit.py --runtimeconfig $config
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Copy-Item $config "evidence/$role-linux-x64.runtimeconfig.json"
+            }
+          }
+      - name: Full Core regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: candidate-runtime-${{ matrix.os }}
+          path: evidence/
