@@ -1,0 +1,52 @@
+name: VS-1995 periodic import official post-merge qualification
+on:
+  push:
+    branches: ["qa/vs1995-periodic-postmerge-9ea6cae-20261211"]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ATAC-Helicopter/VaultSync
+          ref: 9ea6caeb5f70846ba96bc2aad2fc219a52edc1d3
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact candidate and strict build
+        run: |
+          if ((git rev-parse HEAD) -ne '9ea6caeb5f70846ba96bc2aad2fc219a52edc1d3') { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:RUNNER_OS -eq 'Windows') {
+            dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            foreach ($project in @('src/VaultSync.UI/VaultSync.UI.csproj','src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj','src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj','tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj')) {
+              dotnet build $project --framework net10.0 -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Focused import origin and conflict regressions
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~ImportedProjectPresentationTests|FullyQualifiedName~AutomaticMetadataImportTests|FullyQualifiedName~MetadataSyncTests' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+      - name: Full Core regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: candidate-periodic-${{ matrix.os }}
+          path: evidence/
