@@ -49,10 +49,22 @@ def capture(page,attempt,scroll=False):
             shot(win,page+"-"+attempt+"-top")
             if scroll:
                 x("mousemove","--window",win,"900","650")
-                for i in range(5):
-                    x("click","4" if i==0 else "5")
-                    time.sleep(.25)
+                for i in range(8):
+                    x("click","--repeat","6","--delay","120","5")
+                    time.sleep(.4)
                     shot(win,page+"-"+attempt+"-scroll-"+str(i))
+            else:
+                # At 1200x800 the second project lies below the first card.
+                # Filter via the actual search field, then click the visible result.
+                x("mousemove","--window",win,"430","482")
+                x("click","1")
+                x("key","ctrl+a")
+                x("type","Remote acceptance")
+                time.sleep(2)
+                x("mousemove","--window",win,"463","565")
+                x("click","1")
+                time.sleep(2)
+                shot(win,page+"-"+attempt+"-imported")
             assert p.poll() is None
         finally:
             try: os.killpg(p.pid,signal.SIGTERM)
