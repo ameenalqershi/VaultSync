@@ -1,0 +1,65 @@
+name: BUG-19060 final review build and regression
+on:
+  push:
+    branches: ["qa/vs18-review-a205264-20261211"]
+permissions:
+  contents: read
+jobs:
+  review:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      EXACT_SHA: a205264bcb101dceab3af9c5c2f07384770e2a87
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ameenalqershi/VaultSync
+          ref: a205264bcb101dceab3af9c5c2f07384770e2a87
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Verify exact source and SDK
+        run: |
+          if ((git rev-parse HEAD) -ne $env:EXACT_SHA) { throw 'Wrong revision' }
+          if ((dotnet --version) -ne '10.0.405') { throw 'Wrong SDK' }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          (git rev-parse HEAD) | Set-Content evidence/source.txt
+          dotnet --info | Set-Content evidence/sdk.txt
+      - name: Strict solution restore
+        run: dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+      - name: Windows full solution build
+        if: runner.os == 'Windows'
+        run: dotnet build VaultSync.sln --configuration Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+      - name: Linux and macOS application builds
+        if: runner.os != 'Windows'
+        run: |
+          foreach ($project in @('src/VaultSync.UI/VaultSync.UI.csproj','src/VaultSync.RecoveryHost/VaultSync.RecoveryHost.csproj','src/VaultSync.RecoveryController/VaultSync.RecoveryController.csproj')) {
+            dotnet build $project --framework net10.0 --configuration Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Independent focused regression
+        run: dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -p:BuildInParallel=false -m:1 --filter 'FullyQualifiedName~PostCopyHashTimingQaTests|FullyQualifiedName~DeferredSnapshotReferenceFreshnessTests|FullyQualifiedName~BackupLifecycleFaultTests|FullyQualifiedName~VerifyServiceTests' --logger 'trx;LogFileName=review.trx' --results-directory "$PWD/evidence"
+      - name: Release metadata checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/changelog.py check
+          python3 scripts/release_family.py
+          python3 scripts/public_release_metadata.py check
+          python3 scripts/disk_support.py check
+      - name: Retain review evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: review-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: error
