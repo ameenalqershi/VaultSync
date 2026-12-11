@@ -150,7 +150,7 @@ static class Acceptance
         using var bitmap = new RenderTargetBitmap(size, new Vector(96,96));
         bitmap.Render(window);
         using var output = File.Create(Path.Combine(dir,name+".png"));
-        bitmap.Save(output);
+        bitmap.Save(output, PngBitmapEncoderOptions.Default);
     }
     static void CheckGuide(GuideView view, GuideViewModel guide)
     {

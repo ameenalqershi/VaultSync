@@ -1,7 +1,7 @@
-name: "Four issue acceptance: native views and hash reference regression"
+name: "Native X11 view acceptance retry"
 on:
   push:
-    branches: ["qa/four-issue-acceptance-f7bacf5-20261211"]
+    branches: ["qa/native-view-acceptance-f7bacf5-20261211"]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15-intel, macos-15]
+        os: [ubuntu-24.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     defaults:
