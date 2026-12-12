@@ -1,0 +1,78 @@
+name: VS-1898 measured stored verification coverage
+on:
+  push:
+    branches: ["qa/vs1898-coverage-580ad62-20261213"]
+permissions:
+  contents: read
+jobs:
+  coverage:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: baseline
+            sha: d68fe60fcb7c94b12ee8f6a507054e5a4269248c
+            repository: ATAC-Helicopter/VaultSync
+          - label: candidate
+            sha: 580ad628848f8690367f3b8cef3f8fe14a33c7f3
+            repository: ameenalqershi/VaultSync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          dotnet-version: "10.0.405"
+      - name: Strict build and unchanged collection configuration
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          test "$(dotnet --version)" = 10.0.405
+          mkdir evidence
+          git rev-parse HEAD > evidence/source.txt
+          dotnet restore VaultSync.sln -p:NuGetAudit=true -p:NuGetAuditMode=all -warnaserror
+          dotnet build VaultSync.sln -c Release --no-restore -warnaserror -p:UseSharedCompilation=false -m:1
+          cat > "$RUNNER_TEMP/sonar-coverage.runsettings" <<'XML'
+          <RunSettings><DataCollectionRunSettings><DataCollectors>
+          <DataCollector friendlyName="XPlat Code Coverage"><Configuration>
+          <Format>opencover</Format><ExcludeByFile>**/*.axaml</ExcludeByFile>
+          </Configuration></DataCollector>
+          </DataCollectors></DataCollectionRunSettings></RunSettings>
+          XML
+      - name: Verify behavior and collect measured full Core coverage
+        run: |
+          set -euo pipefail
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --filter 'FullyQualifiedName~VerifyServiceTests' --logger 'trx;LogFileName=focused.trx' --results-directory "$PWD/evidence"
+          dotnet test tests/VaultSync.Core.Tests/VaultSync.Core.Tests.csproj -c Release --no-build --settings "$RUNNER_TEMP/sonar-coverage.runsettings" --collect:"XPlat Code Coverage" --logger 'trx;LogFileName=full.trx' --results-directory "$PWD/evidence"
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET, json
+          paths=list(pathlib.Path("evidence").rglob("coverage.opencover.xml"))
+          assert len(paths)==1,paths
+          root=ET.parse(paths[0]).getroot()
+          assert root.tag=="CoverageSession"
+          modules=[m for m in root.findall(".//Module") if pathlib.Path(m.findtext("ModulePath") or "").name=="VaultSync.Core.dll"]
+          assert len(modules)==1
+          module=modules[0]
+          ids={f.get("uid") for f in module.findall("./Files/File") if f.get("fullPath","").replace("\\","/").endswith("/Services/VerifyService.cs")}
+          assert ids
+          lines={}; branches={}
+          for p in module.findall(".//SequencePoint"):
+              if p.get("fileid") in ids and 38<=int(p.get("sl","0"))<=85:
+                  k=int(p.get("sl")); lines[k]=lines.get(k,False) or int(p.get("vc","0"))>0
+          for p in module.findall(".//BranchPoint"):
+              if p.get("fileid") in ids and 38<=int(p.get("sl","0"))<=85:
+                  k=(int(p.get("sl")),p.get("offset"),p.get("path")); branches[k]=branches.get(k,False) or int(p.get("vc","0"))>0
+          assert lines and branches
+          report={"scope":"VerifyStoredBackupAsync lines 38-85; local OpenCover, not Sonar hosted Quality Gate","coveredLines":sum(lines.values()),"lines":len(lines),"coveredBranches":sum(branches.values()),"branches":len(branches),"uncoveredLines":[k for k,v in lines.items() if not v],"uncoveredBranches":[k for k,v in branches.items() if not v]}
+          pathlib.Path("evidence/method-coverage.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: stored-coverage-${{ matrix.label }}
+          path: evidence/
