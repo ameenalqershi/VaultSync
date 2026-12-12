@@ -14,7 +14,7 @@ jobs:
             sha: d68fe60fcb7c94b12ee8f6a507054e5a4269248c
             repository: ATAC-Helicopter/VaultSync
           - label: candidate
-            sha: 580ad628848f8690367f3b8cef3f8fe14a33c7f3
+            sha: 89dfee5a94984c20d084eca5d8cc398b17c81183
             repository: ameenalqershi/VaultSync
     runs-on: ubuntu-24.04
     timeout-minutes: 30
